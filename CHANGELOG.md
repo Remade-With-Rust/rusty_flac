@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.5.2...v0.5.3) - 2026-12-05
+
+### Other
+
+- 8,664 active installs
+- 8,532 active installs
+- 6,874 active installs
+
 ## [0.5.2](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.5.1...v0.5.2) - 2026-11-23
 
 ### Other
