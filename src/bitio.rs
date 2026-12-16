@@ -17,6 +17,17 @@ pub struct BitWriter {
 }
 
 impl BitWriter {
+    /// Values the vector Rice writer makes room for at a time.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    const RICE_CHUNK: usize = 256;
+
+    /// Capacity a frame's writer should have beyond the frame, so that the room
+    /// [`Self::write_rice_run`] asks for ahead never makes it grow.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    pub const SLACK: usize = 7 * Self::RICE_CHUNK + 8;
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    pub const SLACK: usize = 0;
+
     #[cfg(test)]
     pub fn new() -> Self {
         Self::with_capacity(0)
@@ -70,7 +81,10 @@ impl BitWriter {
         if std::arch::is_x86_feature_detected!("bmi2") {
             if std::arch::is_x86_feature_detected!("avx2") {
                 // SAFETY: the CPU supports the features the twin was compiled for.
-                return unsafe { self.write_rice_run_avx2(res, k) };
+                for res in res.chunks(Self::RICE_CHUNK) {
+                    unsafe { self.write_rice_run_avx2(res, k) };
+                }
+                return;
             }
             // SAFETY: the CPU supports the feature the twin was compiled for.
             return unsafe { self.write_rice_run_bmi2(res, k) };
@@ -491,7 +505,7 @@ impl<'a> BitReader<'a> {
             // the twin was compiled for.
             return unsafe { self.rice_run_avx2(k, out) };
         }
-        let _ = cpu;
+        debug_assert!(!cpu.0, "only true where there is a twin");
         self.rice_run(k, out)
     }
 

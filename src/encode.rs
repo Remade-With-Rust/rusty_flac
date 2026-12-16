@@ -24,6 +24,8 @@ use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+use core::mem::MaybeUninit;
 
 use crate::bitio::BitWriter;
 use crate::crc::{crc16, crc8};
@@ -131,8 +133,8 @@ pub struct EncodeStats {
 /// truncated in a way that changes an output byte.
 #[derive(Default)]
 struct EncodeScratch {
-    /// One word buffer shared by the two largest analysis stages, which never
-    /// run at the same time: `autocorrelation`'s windowed products (f64 bit
+    /// One word buffer shared by the largest analysis stages, which never run
+    /// at the same time (see [`zeroed`] for the ones with smaller words): `autocorrelation`'s windowed products (f64 bit
     /// patterns, one per sample) and `plan_partitions`' Rice sums (one row of
     /// `stride` shifted sums per finest partition, `stride` stopping at the
     /// residual's top bit). Shared, the encoder's peak holds the larger of the
@@ -140,9 +142,6 @@ struct EncodeScratch {
     words: Vec<u64>,
     /// `autocorrelation` output, lags `0..=max_order`.
     autoc: Vec<f64>,
-    /// `plan_partitions`' Rice sums where every one fits 32 bits (16-bit audio
-    /// always, at the default block size), half the size of a row in `words`.
-    sums: Vec<u32>,
     /// `plan_partitions` per-level Rice parameters for the two coding methods
     /// (transient within a plan; the winner is copied out).
     ks0: Vec<u32>,
@@ -497,7 +496,7 @@ impl Encoder {
                 md5: Md5::new(),
                 min_frame: u32::MAX,
                 max_frame: 0,
-                bw: BitWriter::with_capacity(bs * ch * bytes + 64),
+                bw: BitWriter::with_capacity(bs * ch * bytes + 64 + BitWriter::SLACK),
             })
         })
     }
@@ -660,8 +659,9 @@ impl Encoder {
         // (first) block — blocks are non-increasing, and a lossless frame
         // never exceeds raw — so it never reallocates.
         let first_bs = n.min(self.block_size);
-        let mut frame_bw =
-            BitWriter::with_capacity(first_bs * self.channels * (bps as usize / 8) + 64);
+        let mut frame_bw = BitWriter::with_capacity(
+            first_bs * self.channels * (bps as usize / 8) + 64 + BitWriter::SLACK,
+        );
         while start < n {
             let bs = (n - start).min(self.block_size);
             wins.ensure(bs, self.block_size);
@@ -1197,12 +1197,19 @@ fn zigzag(v: i32) -> u32 {
 
 /// The word a shifted sum is kept in: `u32` where every sum of a block fits,
 /// `u64` otherwise.
-trait SumWord: Copy + Default + core::ops::AddAssign + core::ops::Add<Output = Self> {
+///
+/// # Safety
+/// Implemented for integers only: any bits are a value, and its alignment is at
+/// most that of `u64` (see [`zeroed`]).
+unsafe trait SumWord:
+    Copy + Default + core::ops::AddAssign + core::ops::Add<Output = Self>
+{
     fn from_u32(v: u32) -> Self;
     fn wide(self) -> u64;
 }
 
-impl SumWord for u32 {
+// SAFETY: an integer.
+unsafe impl SumWord for u32 {
     #[inline(always)]
     fn from_u32(v: u32) -> u32 {
         v
@@ -1213,7 +1220,8 @@ impl SumWord for u32 {
     }
 }
 
-impl SumWord for u64 {
+// SAFETY: an integer.
+unsafe impl SumWord for u64 {
     #[inline(always)]
     fn from_u32(v: u32) -> u64 {
         v.into()
@@ -1642,7 +1650,7 @@ unsafe fn plan_partitions_avx2(
 ) -> ResidualPlan {
     let bits = rice_stride(res) - 1;
     if bits <= 16 && bits as u32 + (usize::BITS - bs.leading_zeros()) <= 31 {
-        return plan_rows16_avx2(res, bs, p, bits, &mut scratch.sums);
+        return plan_rows16_avx2(res, bs, p, bits, &mut scratch.words);
     }
     plan_partitions_body(res, bs, p, scratch)
 }
@@ -1663,14 +1671,13 @@ unsafe fn plan_rows16_avx2(
     bs: usize,
     p: usize,
     bits: usize,
-    sums: &mut Vec<u32>,
+    words: &mut Vec<u64>,
 ) -> ResidualPlan {
     use core::arch::x86_64::*;
     const COLS: usize = 16;
     let max_po = max_partition_order(bs, p);
     let parts = 1usize << max_po;
-    regrow(sums, parts * COLS);
-    sums.resize(parts * COLS, 0);
+    let sums: &mut [u32] = zeroed(words, parts * COLS);
     // The first partition is shorter by the `p` warm-up samples.
     let (first, rest) = res.split_at((bs >> max_po) - p);
     let mut rows = sums.chunks_exact_mut(COLS);
@@ -1764,24 +1771,20 @@ fn plan_partitions_body(
     scratch: &mut EncodeScratch,
 ) -> ResidualPlan {
     let EncodeScratch {
-        words,
-        sums,
-        ks0,
-        ks1,
-        ..
+        words, ks0, ks1, ..
     } = scratch;
     let stride = rice_stride(res);
     // Below a full row every value is below 2^(stride - 1), and a sum has at
     // most `bs` of them.
     let count_bits = usize::BITS - bs.leading_zeros();
     if stride <= RICE_KMAX && stride as u32 - 1 + count_bits <= 32 {
-        plan_rows(res, bs, p, stride, sums, ks0, ks1)
+        plan_rows::<u32>(res, bs, p, stride, words, ks0, ks1)
     } else {
-        plan_rows(res, bs, p, stride, words, ks0, ks1)
+        plan_rows::<u64>(res, bs, p, stride, words, ks0, ks1)
     }
 }
 
-/// [`plan_partitions`] over sums of one word size, in `sums`; `ks0` and `ks1`
+/// [`plan_partitions`] over sums of one word size, in `words`; `ks0` and `ks1`
 /// are scratch as well. All three belong to the encoder and are reused for
 /// every plan of its life.
 #[inline(always)]
@@ -1790,7 +1793,7 @@ fn plan_rows<W: SumWord>(
     bs: usize,
     p: usize,
     stride: usize,
-    sums: &mut Vec<W>,
+    words: &mut Vec<u64>,
     ks0: &mut Vec<u32>,
     ks1: &mut Vec<u32>,
 ) -> ResidualPlan {
@@ -1798,8 +1801,7 @@ fn plan_rows<W: SumWord>(
     let finest_parts = 1usize << max_po;
     let finest_size = bs >> max_po;
     {
-        regrow(sums, finest_parts * stride);
-        sums.resize(finest_parts * stride, W::default());
+        let sums: &mut [W] = zeroed(words, finest_parts * stride);
         let mut idx = 0usize;
         for (part, row) in sums.chunks_exact_mut(stride).enumerate() {
             let cnt = if part == 0 {
@@ -1923,11 +1925,43 @@ fn write_partitioned_residual(
 // LPC
 // ---------------------------------------------------------------------------
 
+/// The shared word buffer as `len` zeroed words of another size, with only as
+/// much of it in use as they take.
+fn zeroed<W: SumWord>(words: &mut Vec<u64>, len: usize) -> &mut [W] {
+    let used = (len * size_of::<W>()).div_ceil(size_of::<u64>());
+    regrow(words, used);
+    words.resize(used, 0);
+    // SAFETY: `words` holds at least `len` words of `W`'s size, initialised, and
+    // a `SumWord` is an integer no stricter aligned than `u64`.
+    unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), len) }
+}
+
+/// The shared word buffer as room for `len` `u32`s, not yet written.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+fn room(words: &mut Vec<u64>, len: usize) -> &mut [MaybeUninit<u32>] {
+    regrow(words, len.div_ceil(2));
+    // SAFETY: the capacity is at least `len` `u32`s, suitably aligned, and
+    // `MaybeUninit` asks nothing of what is in it.
+    unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), len) }
+}
+
+/// Every sample after the first with the one before it, through `part`, as
+/// [`halves`]; the first with a zero.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[inline(always)]
+fn pair_up(samples: &[i32], part: impl Fn(i32) -> i32, out: &mut [MaybeUninit<u32>]) {
+    assert_eq!(samples.len(), out.len());
+    out[0].write(halves(part(samples[0]), 0));
+    for (o, w) in out[1..].iter_mut().zip(samples.windows(2)) {
+        o.write(halves(part(w[1]), part(w[0])));
+    }
+}
+
 /// Empty `buf` and make room for `len` words. When it has to grow, the old
 /// allocation is freed first: its contents are dead, and a grow through
 /// `realloc` would hold old and new at once — on a first-fit embedded heap
 /// that is the encoder's peak.
-fn regrow<T>(buf: &mut Vec<T>, len: usize) {
+fn regrow(buf: &mut Vec<u64>, len: usize) {
     buf.clear();
     if buf.capacity() < len {
         *buf = Vec::with_capacity(len);
@@ -2468,7 +2502,7 @@ fn lpc_residual(
     shift: i32,
     order: usize,
     peak: u32,
-    pairs: &mut Vec<u32>,
+    pairs: &mut Vec<u64>,
 ) -> Vec<i32> {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     if samples.len() > order + 8
@@ -2491,9 +2525,11 @@ fn lpc_residual(
 }
 
 /// Tap pairs of the longest predictor.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
 const TAP_PAIRS: usize = LPC_MAX_ORDER.div_ceil(2);
 
 /// Two neighbouring samples or coefficients as the `i16` halves of one word.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[inline(always)]
 fn halves(first: i32, second: i32) -> u32 {
     (first as u32 & 0xffff) | (second as u32) << 16
@@ -2526,7 +2562,7 @@ unsafe fn lpc_residual_pairs(
     qlp: &[i32],
     shift: i32,
     order: usize,
-    pairs: &mut Vec<u32>,
+    pairs: &mut Vec<u64>,
 ) -> Vec<i32> {
     use core::arch::x86_64::*;
 
@@ -2560,13 +2596,12 @@ unsafe fn lpc_residual_pairs(
     }
 
     let n = samples.len();
-    regrow(pairs, n);
-    pairs.push(halves(samples[0], 0));
-    pairs.extend(samples.windows(2).map(|w| halves(w[1], w[0])));
+    let pairs = room(pairs, n);
+    pair_up(samples, |s| s, pairs);
     let taps = tap_pairs(&qlp[..order]);
     let mut res: Vec<i32> = Vec::with_capacity(n - order);
     let out = res.as_mut_ptr();
-    let x = pairs.as_ptr();
+    let x = pairs.as_ptr().cast();
     let done = match order.div_ceil(2) {
         1 => run::<1>(samples, x, &taps, shift, order, out),
         2 => run::<2>(samples, x, &taps, shift, order, out),
@@ -2585,6 +2620,7 @@ unsafe fn lpc_residual_pairs(
 }
 
 /// Where [`lpc_residual_split`] cuts a sample in two.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
 const SPLIT_BITS: u32 = 12;
 
 /// The LPC residual for wider samples. With `s = hi · 2^12 + lo`, `0 <= lo <
@@ -2603,7 +2639,7 @@ unsafe fn lpc_residual_split(
     qlp: &[i32],
     shift: i32,
     order: usize,
-    pairs: &mut Vec<u32>,
+    pairs: &mut Vec<u64>,
 ) -> Vec<i32> {
     use core::arch::x86_64::*;
 
@@ -2649,15 +2685,13 @@ unsafe fn lpc_residual_split(
     let n = samples.len();
     let low = |s: i32| s & ((1 << SPLIT_BITS) - 1);
     let high = |s: i32| s >> SPLIT_BITS;
-    regrow(pairs, 2 * n);
-    pairs.push(halves(low(samples[0]), 0));
-    pairs.extend(samples.windows(2).map(|w| halves(low(w[1]), low(w[0]))));
-    pairs.push(halves(high(samples[0]), 0));
-    pairs.extend(samples.windows(2).map(|w| halves(high(w[1]), high(w[0]))));
+    let (lows, highs) = room(pairs, 2 * n).split_at_mut(n);
+    pair_up(samples, low, lows);
+    pair_up(samples, high, highs);
     let taps = tap_pairs(&qlp[..order]);
     let mut res: Vec<i32> = Vec::with_capacity(n - order);
     let out = res.as_mut_ptr();
-    let x = (pairs.as_ptr(), pairs.as_ptr().add(n));
+    let x = (lows.as_ptr().cast(), highs.as_ptr().cast());
     let bits = shift as u32;
     macro_rules! run {
         ($($t:literal)+) => {
@@ -2923,7 +2957,7 @@ fn realize_lpc(
         stats.lpc_quantize_failed += 1;
         return None;
     };
-    let res = lpc_residual(samples, &qlp, shift, order, est.peak, &mut scratch.sums);
+    let res = lpc_residual(samples, &qlp, shift, order, est.peak, &mut scratch.words);
     let plan = plan_partitions(&res, n, order, scratch);
     // hdr(8) + warm-up + precision(4) + shift(5) + coeffs + residual hdr(6) + body.
     let bits =
@@ -5043,7 +5077,7 @@ mod tests {
                     let mut scratch = EncodeScratch::default();
                     let want = plan_partitions_body(&res, bs, p, &mut scratch);
                     assert_eq!(rice_stride(&res), bits as usize + 1);
-                    let sums = &mut scratch.sums;
+                    let sums = &mut scratch.words;
                     let got = unsafe { plan_rows16_avx2(&res, bs, p, bits as usize, sums) };
                     let at = format!("bs={bs} p={p} bits={bits} shape={shape}");
                     assert_eq!(got.bits, want.bits, "{at}");

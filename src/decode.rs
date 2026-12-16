@@ -1099,6 +1099,7 @@ fn restore_fixed_scalar(buf: &mut [i32], order: usize) {
 /// `bps` is the subframe's sample size. A stream whose samples exceed it is
 /// broken; what it decodes to is unspecified, as in other decoders.
 fn restore_lpc(buf: &mut [i32], qlp: &[i32], shift: u32, bps: u32) {
+    let _ = bps; // only the vector kernels need it
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if (5..=12).contains(&qlp.len())
         && std::arch::is_x86_feature_detected!("avx2")
