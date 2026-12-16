@@ -153,6 +153,24 @@ impl BitWriter {
                     put!(second(quad), b);
                     continue;
                 }
+                let pairs = [
+                    first(pair),
+                    _mm_extract_epi64::<1>(_mm256_castsi256_si128(pair)) as u64,
+                    second(pair),
+                    _mm_extract_epi64::<1>(_mm256_extracti128_si256::<1>(pair)) as u64,
+                ];
+                let lens = [
+                    first(pair_len),
+                    _mm_extract_epi64::<1>(_mm256_castsi256_si128(pair_len)) as u64,
+                    second(pair_len),
+                    _mm_extract_epi64::<1>(_mm256_extracti128_si256::<1>(pair_len)) as u64,
+                ];
+                if lens.iter().all(|&l| l <= MAX_WORD) {
+                    for (w, l) in pairs.into_iter().zip(lens) {
+                        put!(w, l);
+                    }
+                    continue;
+                }
             }
             // SAFETY: `at` is within the buffer's capacity and everything below
             // it has been written.
