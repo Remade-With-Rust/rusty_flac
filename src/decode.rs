@@ -7,8 +7,9 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
-use crate::bitio::BitReader;
+use crate::bitio::{BitReader, RiceCpu};
 use crate::crc::{crc16, crc8};
 use crate::prof::{self, Ctr, Stage};
 
@@ -503,13 +504,52 @@ fn write_interleaved<S: Sample>(
     scale: Scale,
     out: &mut Vec<S>,
 ) {
+    let total = bs * chans.len();
+    out.reserve(total);
+    let dst = &mut out.spare_capacity_mut()[..total];
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports the feature the twin was compiled for.
+        unsafe { fill_interleaved_avx2(chans, bs, ch_assign, scale, dst) };
+    } else {
+        fill_interleaved(chans, bs, ch_assign, scale, dst);
+    }
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    fill_interleaved(chans, bs, ch_assign, scale, dst);
+    // SAFETY: the `total` places after the old end were reserved and, by
+    // `fill_interleaved`, each written.
+    unsafe { out.set_len(out.len() + total) };
+}
+
+/// [`fill_interleaved`] compiled for AVX2: the same loops, eight lanes wide.
+///
+/// # Safety
+/// AVX2 must be available.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_interleaved_avx2<S: Sample>(
+    chans: &[Vec<i32>],
+    bs: usize,
+    ch_assign: u32,
+    scale: Scale,
+    dst: &mut [MaybeUninit<S>],
+) {
+    fill_interleaved(chans, bs, ch_assign, scale, dst);
+}
+
+/// The body of [`write_interleaved`]: writes every place of `dst`, which has
+/// `bs` for each channel.
+#[inline(always)]
+fn fill_interleaved<S: Sample>(
+    chans: &[Vec<i32>],
+    bs: usize,
+    ch_assign: u32,
+    scale: Scale,
+    dst: &mut [MaybeUninit<S>],
+) {
     let nch = chans.len();
-    let start = out.len();
-    // The fill is the block's size (cache-resident when the caller reuses
-    // `out` per frame); every slot is then overwritten.
-    out.resize(start + bs * nch, S::default());
-    let dst = &mut out[start..];
-    let cv = |v: i32| S::from_native(v, scale);
+    assert_eq!(dst.len(), bs * nch);
+    let cv = |v: i32| MaybeUninit::new(S::from_native(v, scale));
     match chans {
         [m] => {
             for (d, &v) in dst.iter_mut().zip(&m[..bs]) {
@@ -682,9 +722,8 @@ fn decode_subframe(
             drop(hdr_scope);
             let _s = prof::scope(Stage::Misc);
             prof::count(Ctr::Verbatim, 1);
-            for slot in out.iter_mut() {
-                *slot = br.read_signed(ebps).ok_or(DecodeError::Truncated)?;
-            }
+            br.read_signed_run(ebps, out)
+                .ok_or(DecodeError::Truncated)?;
         }
         0b001000..=0b001100 => {
             let order = (ty & 0x07) as usize;
@@ -736,7 +775,7 @@ fn decode_subframe(
             );
             decode_residual(br, bs, order, out)?;
             let _s = prof::scope(Stage::Lpc);
-            restore_lpc(out, &qlp[..order], shift as u32);
+            restore_lpc(out, &qlp[..order], shift as u32, ebps);
         }
         _ => return Err(DecodeError::BadSubframe("reserved type")),
     }
@@ -883,8 +922,6 @@ fn undo_wide_side(ch_assign: u32, a: &mut [i32], b: &mut [i32], side: &[i64]) {
     }
 }
 
-/// Partitioned Rice residual: appends `bs - order` residuals to `out`
-/// (which already holds the warm-up samples).
 /// Partitioned Rice residual: fills `out[order..]` (warm-ups already in
 /// `out[..order]`).
 fn decode_residual(
@@ -909,6 +946,7 @@ fn decode_residual(
     if bs % n_part != 0 || psize < order {
         return Err(DecodeError::BadSubframe("partition geometry"));
     }
+    let cpu = RiceCpu::detect();
     let mut w = order;
     for part in 0..n_part {
         let cnt = if part == 0 { psize - order } else { psize };
@@ -918,15 +956,14 @@ fn decode_residual(
             prof::count(Ctr::EscapePartitions, 1);
             let raw = br.read_bits(5).ok_or(DecodeError::Truncated)?;
             if raw > 0 {
-                for slot in &mut out[w..w + cnt] {
-                    *slot = br.read_signed(raw).ok_or(DecodeError::Truncated)?;
-                }
+                br.read_signed_run(raw, &mut out[w..w + cnt])
+                    .ok_or(DecodeError::Truncated)?;
             } else {
                 out[w..w + cnt].fill(0);
             }
             w += cnt;
         } else {
-            br.read_rice_signed_run(param, &mut out[w..w + cnt])
+            br.read_rice_signed_run(param, &mut out[w..w + cnt], cpu)
                 .ok_or(DecodeError::Truncated)?;
             w += cnt;
         }
@@ -944,6 +981,70 @@ fn decode_residual(
 /// exact mod 2^32 in any order, so this equals the textbook form bit for
 /// bit (`restore_fixed_ref` in the tests).
 fn restore_fixed(buf: &mut [i32], order: usize) {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports the feature the kernel was compiled for.
+        let done = unsafe {
+            match order {
+                1 => restore_fixed_avx2::<1>(buf),
+                2 => restore_fixed_avx2::<2>(buf),
+                3 => restore_fixed_avx2::<3>(buf),
+                4 => restore_fixed_avx2::<4>(buf),
+                _ => return,
+            }
+        };
+        // The rest, with the last samples restored as its warm-up.
+        return restore_fixed_scalar(&mut buf[done - order..], order);
+    }
+    restore_fixed_scalar(buf, order)
+}
+
+/// [`restore_fixed`] eight samples at a time; returns how many samples of `buf`
+/// are done.
+///
+/// A residual of order k is a k-th difference, so undoing it is k running sums
+/// one after the other, each over the last one's output. Within a vector a
+/// running sum is three shifted adds, and what came before is one more.
+///
+/// # Safety
+/// AVX2 must be available; `ORDER` in `1..=4` and at most `buf.len()`.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn restore_fixed_avx2<const ORDER: usize>(buf: &mut [i32]) -> usize {
+    use core::arch::x86_64::*;
+    // Where each sum stands after the warm-up: the differences at its last
+    // sample, from order ORDER - 1 down to the sample itself.
+    let mut carry = [_mm256_setzero_si256(); ORDER];
+    let mut diffs = [0i32; ORDER];
+    diffs.copy_from_slice(&buf[..ORDER]);
+    for (k, c) in carry.iter_mut().rev().enumerate() {
+        *c = _mm256_set1_epi32(diffs[ORDER - 1]);
+        for i in (k + 1..ORDER).rev() {
+            diffs[i] = diffs[i].wrapping_sub(diffs[i - 1]);
+        }
+    }
+    let top = _mm256_set1_epi32(7);
+    let mut done = ORDER;
+    for block in buf[ORDER..].chunks_exact_mut(8) {
+        let at = block.as_mut_ptr() as *mut __m256i;
+        let mut v = _mm256_loadu_si256(at);
+        for c in &mut carry {
+            v = _mm256_add_epi32(v, _mm256_slli_si256::<4>(v));
+            v = _mm256_add_epi32(v, _mm256_slli_si256::<8>(v));
+            // The lower half's sum into every lane of the upper half.
+            let low = _mm256_permute2x128_si256::<0x08>(v, v);
+            v = _mm256_add_epi32(v, _mm256_shuffle_epi32::<0xff>(low));
+            v = _mm256_add_epi32(v, *c);
+            *c = _mm256_permutevar8x32_epi32(v, top);
+        }
+        _mm256_storeu_si256(at, v);
+        done += 8;
+    }
+    done
+}
+
+/// The portable [`restore_fixed`].
+fn restore_fixed_scalar(buf: &mut [i32], order: usize) {
     let (warm, rest) = buf.split_at_mut(order);
     match order {
         0 => {}
@@ -992,23 +1093,197 @@ fn restore_fixed(buf: &mut [i32], order: usize) {
 /// Invert the LPC predictor in place. The recurrence is inherently serial,
 /// but const-order specializations let the compiler keep the whole predictor
 /// state in registers for the common orders. On x86-64 with AVX2, orders
-/// 5..=12 go to [`restore_lpc_avx2`].
-fn restore_lpc(buf: &mut [i32], qlp: &[i32], shift: u32) {
+/// 5..=12 go to [`restore_lpc_ahead`] where 32 bits hold every prediction
+/// (16-bit audio, nearly always), and else to [`restore_lpc_avx2`].
+///
+/// `bps` is the subframe's sample size. A stream whose samples exceed it is
+/// broken; what it decodes to is unspecified, as in other decoders.
+fn restore_lpc(buf: &mut [i32], qlp: &[i32], shift: u32, bps: u32) {
+    let _ = bps; // only the vector kernels need it
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if (5..=12).contains(&qlp.len())
         && std::arch::is_x86_feature_detected!("avx2")
         && std::arch::is_x86_feature_detected!("bmi2")
     {
+        let sum_abs: u64 = qlp.iter().map(|&c| u64::from(c.unsigned_abs())).sum();
         // SAFETY: the CPU supports the features the kernels were compiled for.
         return unsafe {
-            if qlp.len() <= 8 {
+            if sum_abs << (bps - 1) < 1 << 31 {
+                restore_lpc_ahead(buf, qlp, shift)
+            } else if qlp.len() <= 8 {
                 restore_lpc_o8(buf, qlp, shift)
             } else {
                 restore_lpc_avx2(buf, qlp, shift)
             }
         };
     }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("bmi2") {
+        // SAFETY: the CPU supports the feature the kernels were compiled for.
+        unsafe {
+            match qlp.len() {
+                2 => return restore_lpc_short::<2>(buf, qlp, shift),
+                3 => return restore_lpc_short::<3>(buf, qlp, shift),
+                4 => return restore_lpc_short::<4>(buf, qlp, shift),
+                _ => {}
+            }
+        }
+    }
     restore_lpc_scalar(buf, qlp, shift)
+}
+
+/// LPC restore for orders 2..=4 with the whole history in registers: four
+/// samples a trip, so its members change roles in the source and not by moves,
+/// and BMI2's shift, which takes its count from any register.
+///
+/// # Safety
+/// BMI2 must be available; `ORDER` in `2..=4`, `qlp` that long and `buf` at
+/// least.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "bmi2")]
+unsafe fn restore_lpc_short<const ORDER: usize>(buf: &mut [i32], qlp: &[i32], shift: u32) {
+    debug_assert!((2..=4).contains(&ORDER) && qlp.len() == ORDER && buf.len() >= ORDER);
+    let c = |j: usize| qlp.get(j).map_or(0, |&v| i64::from(v));
+    let (c0, c1, c2, c3) = (c(0), c(1), c(2), c(3));
+    let (warm, rest) = buf.split_at_mut(ORDER);
+    let h = |lag: usize| ORDER.checked_sub(lag).map_or(0, |i| i64::from(warm[i]));
+    let (mut h3, mut h2, mut h1, mut h0) = (h(4), h(3), h(2), h(1));
+    macro_rules! step {
+        ($slot:expr, $h3:ident, $h2:ident, $h1:ident, $h0:ident) => {{
+            let mut sum = c1 * $h1;
+            if ORDER > 2 {
+                sum += c2 * $h2;
+            }
+            if ORDER > 3 {
+                sum += c3 * $h3;
+            }
+            // The newest sample last: the recurrence runs through it.
+            sum += c0 * $h0;
+            let x = $slot.wrapping_add((sum >> shift) as i32);
+            *$slot = x;
+            i64::from(x)
+        }};
+    }
+    let mut chunks = rest.chunks_exact_mut(4);
+    for q in &mut chunks {
+        let [s0, s1, s2, s3] = q else { unreachable!() };
+        let x0 = step!(s0, h3, h2, h1, h0);
+        let x1 = step!(s1, h2, h1, h0, x0);
+        let x2 = step!(s2, h1, h0, x0, x1);
+        let x3 = step!(s3, h0, x0, x1, x2);
+        (h3, h2, h1, h0) = (x0, x1, x2, x3);
+    }
+    for slot in chunks.into_remainder() {
+        let x = step!(slot, h3, h2, h1, h0);
+        (h3, h2, h1, h0) = (h2, h1, h0, x);
+    }
+}
+
+/// LPC restore for orders 5..=12 in 32-bit arithmetic, the older taps ahead of
+/// time.
+///
+/// The recurrence runs through the newest sample, so the four newest are
+/// multiplied in general registers, the newest last. A sample's part in the
+/// predictions five and more ahead has time: when it is four samples old it is
+/// multiplied by all of those coefficients at once, into a vector of pending
+/// sums whose lowest lane is the next prediction's. That is one multiply, one
+/// add and one shift of the vector per sample, where collecting the older taps
+/// per prediction takes two multiplies and a sum across the lanes.
+///
+/// # Safety
+/// AVX2 and BMI2 must be available, `qlp.len()` in `5..=12` and no longer than
+/// `buf`. (Where a prediction does not fit 32 bits the result wraps.)
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,bmi2")]
+unsafe fn restore_lpc_ahead(buf: &mut [i32], qlp: &[i32], shift: u32) {
+    use core::arch::x86_64::*;
+    let order = qlp.len();
+    debug_assert!((5..=12).contains(&order) && buf.len() >= order);
+    let c = |j: usize| qlp.get(j).copied().unwrap_or(0);
+    let (c0, c1, c2, c3) = (c(0), c(1), c(2), c(3));
+    // What the warm-up samples older than four add to the first predictions.
+    let mut init = [0i32; 8];
+    for (ahead, sum) in init.iter_mut().enumerate() {
+        for lag in 5 + ahead..=order {
+            *sum = sum.wrapping_add(c(lag - 1).wrapping_mul(buf[order + ahead - lag]));
+        }
+    }
+    let (mut h3, mut h2, mut h1, mut h0) = (
+        buf[order - 4],
+        buf[order - 3],
+        buf[order - 2],
+        buf[order - 1],
+    );
+    // One sample. `oldest` is the one of lag 4: for the next prediction it is of
+    // lag 5, the first coefficient in `older`.
+    macro_rules! step {
+        ($slot:expr, $oldest:ident, $h2:ident, $h1:ident, $h0:ident, $next:expr, $take:expr) => {{
+            let sum = $take
+                .wrapping_add(c3.wrapping_mul($oldest))
+                .wrapping_add(c2.wrapping_mul($h2))
+                .wrapping_add(c1.wrapping_mul($h1))
+                .wrapping_add(c0.wrapping_mul($h0));
+            let x = $slot.wrapping_add(sum >> shift);
+            *$slot = x;
+            $next;
+            x
+        }};
+    }
+    macro_rules! run {
+        ($next:ident, $take:ident) => {
+            let mut chunks = buf[order..].chunks_exact_mut(4);
+            for q in &mut chunks {
+                let [s0, s1, s2, s3] = q else { unreachable!() };
+                let x0 = step!(s0, h3, h2, h1, h0, $next!(h3), $take!());
+                let x1 = step!(s1, h2, h1, h0, x0, $next!(h2), $take!());
+                let x2 = step!(s2, h1, h0, x0, x1, $next!(h1), $take!());
+                let x3 = step!(s3, h0, x0, x1, x2, $next!(h0), $take!());
+                (h3, h2, h1, h0) = (x0, x1, x2, x3);
+            }
+            for slot in chunks.into_remainder() {
+                let x = step!(slot, h3, h2, h1, h0, $next!(h3), $take!());
+                (h3, h2, h1, h0) = (h2, h1, h0, x);
+            }
+        };
+    }
+    if order <= 8 {
+        let older = _mm_setr_epi32(c(4), c(5), c(6), c(7));
+        let mut ahead = _mm_loadu_si128(init.as_ptr() as *const __m128i);
+        macro_rules! take {
+            () => {
+                _mm_cvtsi128_si32(ahead)
+            };
+        }
+        macro_rules! next {
+            ($x:ident) => {
+                ahead = _mm_add_epi32(
+                    _mm_srli_si128::<4>(ahead),
+                    _mm_mullo_epi32(_mm_set1_epi32($x), older),
+                )
+            };
+        }
+        run!(next, take);
+    } else {
+        let older = _mm256_setr_epi32(c(4), c(5), c(6), c(7), c(8), c(9), c(10), c(11));
+        let down = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 0);
+        let zero = _mm256_setzero_si256();
+        let mut ahead = _mm256_loadu_si256(init.as_ptr() as *const __m256i);
+        macro_rules! take {
+            () => {
+                _mm_cvtsi128_si32(_mm256_castsi256_si128(ahead))
+            };
+        }
+        macro_rules! next {
+            ($x:ident) => {
+                // The lane that was taken comes round to the top: cleared there.
+                ahead = _mm256_add_epi32(
+                    _mm256_permutevar8x32_epi32(_mm256_blend_epi32::<1>(ahead, zero), down),
+                    _mm256_mullo_epi32(_mm256_set1_epi32($x), older),
+                )
+            };
+        }
+        run!(next, take);
+    }
 }
 
 /// LPC restore for orders 5..=12 with the taps split by age.
@@ -1202,8 +1477,12 @@ fn restore_lpc_scalar(buf: &mut [i32], qlp: &[i32], shift: u32) {
 pub fn decode(data: &[u8]) -> Result<(StreamInfo, Vec<Vec<i32>>), DecodeError> {
     let mut dec = Decoder::new(data)?;
     let info = dec.streaminfo().clone();
+    // The header's count is only a claim, and one flipped bit can make it 2^36.
+    // Reserve no more than a bit of input per sample accounts for: beyond that
+    // (near-silence) the vectors grow as the samples turn up.
+    let expected = info.total_samples.min(8 * data.len() as u64);
     let mut out: Vec<Vec<i32>> = (0..info.channels)
-        .map(|_| Vec::with_capacity(info.total_samples as usize))
+        .map(|_| Vec::with_capacity(expected as usize))
         .collect();
     while dec.next_frame(&mut out)?.is_some() {}
     Ok((info, out))
@@ -1502,6 +1781,53 @@ mod tests {
     /// extreme coefficients (+-2^14) and full-range (wrapping) samples: the
     /// dispatching restore (AVX2 for 5..=12 where the CPU has it) and the
     /// scalar loops both match the oracle exactly.
+    /// The 32-bit kernel gives back samples of every size it is used for, from
+    /// residuals made in 64 bits.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[test]
+    fn restore_lpc_ahead_inverts_prediction() {
+        if !std::arch::is_x86_feature_detected!("avx2")
+            || !std::arch::is_x86_feature_detected!("bmi2")
+        {
+            return;
+        }
+        let mut x = 0x0123_4567_89AB_CDEFu64;
+        let mut rnd = move |m: i64| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((x >> 24) as i64).rem_euclid(2 * m + 1) - m
+        };
+        for order in 5..=12usize {
+            for bps in [8u32, 16, 17] {
+                let top = (1i64 << (bps - 1)) - 1;
+                // Coefficients up to the largest sum the dispatch lets through.
+                let most = ((1i64 << 31) >> (bps - 1)) - 1;
+                for shift in [0u32, 5, 10, 15] {
+                    let qlp: Vec<i32> = (0..order)
+                        .map(|_| rnd((most / order as i64).min(16383)) as i32)
+                        .collect();
+                    let n = order + rnd(150).unsigned_abs() as usize;
+                    let want: Vec<i32> = (0..n)
+                        .map(|i| if i % 7 == 2 { -top - 1 } else { rnd(top) } as i32)
+                        .collect();
+                    let mut got = want.clone();
+                    for i in order..n {
+                        let sum: i64 = (0..order)
+                            .map(|j| qlp[j] as i64 * want[i - 1 - j] as i64)
+                            .sum();
+                        got[i] = want[i].wrapping_sub((sum >> shift) as i32);
+                    }
+                    let mut dispatched = got.clone();
+                    unsafe { restore_lpc_ahead(&mut got, &qlp, shift) };
+                    assert_eq!(got, want, "order={order} bps={bps} shift={shift}");
+                    restore_lpc(&mut dispatched, &qlp, shift, bps);
+                    assert_eq!(dispatched, want, "order={order} bps={bps} shift={shift}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn restore_lpc_matches_reference() {
         let mut x = 0x0123_4567_89AB_CDEFu64;
@@ -1536,13 +1862,29 @@ mod tests {
                 let mut want = buf.clone();
                 restore_lpc_ref(&mut want, &qlp, shift);
                 let mut a = buf.clone();
-                restore_lpc(&mut a, &qlp, shift);
+                restore_lpc(&mut a, &qlp, shift, 32);
                 assert_eq!(a, want, "dispatch order={order} shift={shift}");
                 let mut b = buf;
                 restore_lpc_scalar(&mut b, &qlp, shift);
                 assert_eq!(b, want, "scalar order={order} shift={shift}");
             }
         }
+    }
+
+    /// A header that claims 2^36 - 1 samples must not make [`decode`] reserve
+    /// for them (it aborted the process).
+    #[test]
+    fn sample_count_is_only_a_claim() {
+        let (l, r) = test_signal(5000);
+        let mut enc = crate::Encoder::new(44100, 2, 16).unwrap();
+        enc.push_planar(&[&l, &r]).unwrap();
+        let mut stream = enc.finish();
+        // The count's 36 bits end at byte 18 of STREAMINFO, which starts at 8.
+        stream[8 + 13] |= 0x0f;
+        stream[8 + 14..8 + 18].fill(0xff);
+        let (info, out) = decode(&stream).unwrap();
+        assert_eq!(info.total_samples, (1 << 36) - 1);
+        assert_eq!(out, [l, r]);
     }
 
     #[test]

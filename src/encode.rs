@@ -24,6 +24,8 @@ use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+use core::mem::MaybeUninit;
 
 use crate::bitio::BitWriter;
 use crate::crc::{crc16, crc8};
@@ -131,8 +133,8 @@ pub struct EncodeStats {
 /// truncated in a way that changes an output byte.
 #[derive(Default)]
 struct EncodeScratch {
-    /// One word buffer shared by the two largest analysis stages, which never
-    /// run at the same time: `autocorrelation`'s windowed products (f64 bit
+    /// One word buffer shared by the largest analysis stages, which never run
+    /// at the same time (see [`zeroed`] for the ones with smaller words): `autocorrelation`'s windowed products (f64 bit
     /// patterns, one per sample) and `plan_partitions`' Rice sums (one row of
     /// `stride` shifted sums per finest partition, `stride` stopping at the
     /// residual's top bit). Shared, the encoder's peak holds the larger of the
@@ -494,7 +496,7 @@ impl Encoder {
                 md5: Md5::new(),
                 min_frame: u32::MAX,
                 max_frame: 0,
-                bw: BitWriter::with_capacity(bs * ch * bytes + 64),
+                bw: BitWriter::with_capacity(bs * ch * bytes + 64 + BitWriter::SLACK),
             })
         })
     }
@@ -657,8 +659,9 @@ impl Encoder {
         // (first) block — blocks are non-increasing, and a lossless frame
         // never exceeds raw — so it never reallocates.
         let first_bs = n.min(self.block_size);
-        let mut frame_bw =
-            BitWriter::with_capacity(first_bs * self.channels * (bps as usize / 8) + 64);
+        let mut frame_bw = BitWriter::with_capacity(
+            first_bs * self.channels * (bps as usize / 8) + 64 + BitWriter::SLACK,
+        );
         while start < n {
             let bs = (n - start).min(self.block_size);
             wins.ensure(bs, self.block_size);
@@ -1192,29 +1195,69 @@ fn zigzag(v: i32) -> u32 {
     ((v << 1) ^ (v >> 31)) as u32
 }
 
+/// The word a shifted sum is kept in: `u32` where every sum of a block fits,
+/// `u64` otherwise.
+///
+/// # Safety
+/// Implemented for integers only: any bits are a value, and its alignment is at
+/// most that of `u64` (see [`zeroed`]).
+unsafe trait SumWord:
+    Copy + Default + core::ops::AddAssign + core::ops::Add<Output = Self>
+{
+    fn from_u32(v: u32) -> Self;
+    fn wide(self) -> u64;
+}
+
+// SAFETY: an integer.
+unsafe impl SumWord for u32 {
+    #[inline(always)]
+    fn from_u32(v: u32) -> u32 {
+        v
+    }
+    #[inline(always)]
+    fn wide(self) -> u64 {
+        self.into()
+    }
+}
+
+// SAFETY: an integer.
+unsafe impl SumWord for u64 {
+    #[inline(always)]
+    fn from_u32(v: u32) -> u64 {
+        v.into()
+    }
+    #[inline(always)]
+    fn wide(self) -> u64 {
+        self
+    }
+}
+
 /// `sums[k] = Σ (zigzag(v) >> k)` over a residual slice, for k = 0..=14.
 /// The exact Rice bit cost at parameter k is `sums[k] + cnt·(1 + k)` — one
 /// pass yields every parameter's exact cost. Integer sums, so the AVX2 path
 /// is exact (gated by `rice_sums_avx2_matches_scalar`).
 ///
+/// `out` comes zeroed (the kernels that count block by block add to it).
+///
 /// Only `out.len()` sums are produced (k = 0..out.len()): the caller sizes
 /// `out` to the residual's top bit, above which every sum is zero.
 #[inline]
-fn rice_sums_into(res: &[i32], out: &mut [u64]) {
+fn rice_sums_into<W: SumWord>(res: &[i32], out: &mut [W]) {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // A row of at most 16 sums means every zigzagged value is below
-            // 2^16 (`rice_stride`), so a partition of fewer than 2^16 of them
-            // sums inside u32: eight lanes a vector, two vectors for k 0..15.
-            if out.len() <= 16 && res.len() < 1 << 16 {
-                // SAFETY: guarded by the runtime AVX2 check.
-                unsafe { rice_sums_avx2_u32(res, out) };
-                return;
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("popcnt")
+        {
+            // A row of at most 17 sums means every zigzagged value is below
+            // 2^16 (`rice_stride`).
+            // SAFETY: guarded by the runtime AVX2 and POPCNT checks.
+            unsafe {
+                if out.len() <= 17 {
+                    rice_sums_planes(res, out.len() - 1, out);
+                } else {
+                    rice_sums_planes_wide(res, out);
+                }
             }
-            // SAFETY: guarded by the runtime AVX2 check.
-            let all = unsafe { rice_sums_avx2(res) };
-            out.copy_from_slice(&all[..out.len()]);
             return;
         }
     }
@@ -1229,7 +1272,7 @@ fn rice_sums_into(res: &[i32], out: &mut [u64]) {
 /// also fit 32 bits — always, for 16-bit audio — the sums are accumulated in
 /// u32 (exact, and one add per term instead of a 64-bit add with carry on a
 /// 32-bit core).
-fn rice_sums_scalar_into(res: &[i32], out: &mut [u64]) {
+fn rice_sums_scalar_into<W: SumWord>(res: &[i32], out: &mut [W]) {
     let top = out.len() - 1;
     let cnt_bits = usize::BITS - res.len().leading_zeros();
     if out.len() <= RICE_KMAX && top as u32 + cnt_bits <= 32 {
@@ -1242,27 +1285,28 @@ fn rice_sums_scalar_into(res: &[i32], out: &mut [u64]) {
         // (constant indices), no per-k loop. The generic loop below costs 9
         // instructions per (sample, k) on Xtensa (shift-amount setup, load,
         // add, store, loop control); opt-level "s" does not unroll it.
-        if let Some(row) = RICE_ROWS.get(out.len()) {
-            return row(res, out);
-        }
         let mut acc = [0u32; RICE_KMAX];
         let acc = &mut acc[..out.len()];
-        for &v in res {
-            let u = zigzag(v);
-            for (k, a) in acc.iter_mut().enumerate() {
-                *a += u >> k;
+        if let Some(row) = RICE_ROWS.get(acc.len()) {
+            row(res, acc);
+        } else {
+            for &v in res {
+                let u = zigzag(v);
+                for (k, a) in acc.iter_mut().enumerate() {
+                    *a += u >> k;
+                }
             }
         }
         for (o, &a) in out.iter_mut().zip(acc.iter()) {
-            *o = a as u64;
+            *o = W::from_u32(a);
         }
         return;
     }
-    out.fill(0);
+    out.fill(W::default());
     for &v in res {
         let u = zigzag(v);
         for (k, s) in out.iter_mut().enumerate() {
-            *s += (u >> k) as u64;
+            *s += W::from_u32(u >> k);
         }
     }
 }
@@ -1271,15 +1315,13 @@ fn rice_sums_scalar_into(res: &[i32], out: &mut [u64]) {
 macro_rules! rice_rows {
     ($($name:ident, $n:literal, $($k:literal)+;)+) => {
         $(
-            fn $name(res: &[i32], out: &mut [u64]) {
+            fn $name(res: &[i32], out: &mut [u32]) {
                 let mut acc = [0u32; $n];
                 for &v in res {
                     let u = zigzag(v);
                     $(acc[$k] += u >> $k;)+
                 }
-                for (o, a) in out.iter_mut().zip(acc) {
-                    *o = a as u64;
-                }
+                out.copy_from_slice(&acc);
             }
         )+
     };
@@ -1308,7 +1350,7 @@ rice_rows! {
 }
 
 /// Row bodies by width (index 0 unused: a row always has k = 0).
-type RiceRow = fn(&[i32], &mut [u64]);
+type RiceRow = fn(&[i32], &mut [u32]);
 static RICE_ROWS: [RiceRow; 21] = [
     rice_row_1,
     rice_row_1,
@@ -1344,78 +1386,143 @@ fn rice_stride(res: &[i32]) -> usize {
     ((32 - or.leading_zeros()) as usize).min(RICE_KMAX) + 1
 }
 
-/// [`rice_sums_avx2`] in u32 lanes, for rows of at most 16 sums: eight k per
-/// vector, so two shift-add pairs a sample where the u64 kernel needs four,
-/// and the row is written straight into `out` (no 31-entry stack row, no
-/// copy). The caller guarantees every value is below 2^16 and there are fewer
-/// than 2^16 of them, so no lane can overflow.
+/// The shifted sums from bit counts, for zigzagged values below 2^16.
+///
+/// `Σ (u >> k)` is `Σ_j 2^(j-k) · c_j` over the bits `j >= k`, where `c_j` says
+/// how many of the values have bit `j` set. So 32 values are turned into byte
+/// vectors, each bit position is counted with one mask and one `popcnt`, and
+/// the sums follow from the top bit down as `s = 2s + c`: about 3 instructions
+/// a value for the whole row, where shifting each value by every `k` took 12.
+///
+/// # Safety
+/// AVX2 and POPCNT must be available. `out` is zeroed, has a place for each of the `bits`, and every
+/// zigzagged value is below `2^bits`, with `bits <= 16`.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
-#[target_feature(enable = "avx2")]
-unsafe fn rice_sums_avx2_u32(res: &[i32], out: &mut [u64]) {
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn rice_sums_planes<W: SumWord>(res: &[i32], bits: usize, out: &mut [W]) {
     use core::arch::x86_64::*;
-    debug_assert!(out.len() <= 16 && res.iter().all(|&v| zigzag(v) < 1 << 16));
-    let sh0 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-    let sh1 = _mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15);
-    let mut a0 = _mm256_setzero_si256();
-    let mut a1 = _mm256_setzero_si256();
-    for &v in res {
-        let b = _mm256_set1_epi32(zigzag(v) as i32);
-        a0 = _mm256_add_epi32(a0, _mm256_srlv_epi32(b, sh0));
-        a1 = _mm256_add_epi32(a1, _mm256_srlv_epi32(b, sh1));
+    debug_assert!(bits <= 16 && res.iter().all(|&v| zigzag(v) >> bits == 0));
+    let mut count = |block: &[i32; 32]| {
+        let p = block.as_ptr() as *const __m256i;
+        // Zigzagged, then packed to 16 bits (the order of the lanes does not
+        // matter to a count).
+        let fold = |i: usize| {
+            let v = _mm256_loadu_si256(p.add(i));
+            _mm256_xor_si256(_mm256_add_epi32(v, v), _mm256_srai_epi32::<31>(v))
+        };
+        let a = _mm256_packus_epi32(fold(0), fold(1));
+        let b = _mm256_packus_epi32(fold(2), fold(3));
+        let mut sum = W::default();
+        let mut planes = |mut bytes: __m256i, low: usize, n: usize| {
+            for k in (low..low + n).rev() {
+                let set = (_mm256_movemask_epi8(bytes) as u32).count_ones();
+                sum = sum + sum + W::from_u32(set);
+                out[k] += sum;
+                bytes = _mm256_add_epi8(bytes, bytes);
+            }
+        };
+        if bits > 8 {
+            let n = bits - 8;
+            let high = _mm256_packus_epi16(_mm256_srli_epi16::<8>(a), _mm256_srli_epi16::<8>(b));
+            // The top bit in use to bit 7 of its byte.
+            planes(
+                _mm256_sll_epi16(high, _mm_cvtsi32_si128(8 - n as i32)),
+                8,
+                n,
+            );
+        }
+        let n = bits.min(8);
+        let byte = _mm256_set1_epi16(0xff);
+        let low = _mm256_packus_epi16(_mm256_and_si256(a, byte), _mm256_and_si256(b, byte));
+        planes(_mm256_sll_epi16(low, _mm_cvtsi32_si128(8 - n as i32)), 0, n);
+    };
+    let (blocks, rest) = res.split_at(res.len() / 32 * 32);
+    for block in blocks.chunks_exact(32) {
+        count(block.try_into().expect("32 values"));
     }
-    let mut lanes = [0u32; 16];
-    _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, a0);
-    _mm256_storeu_si256(lanes.as_mut_ptr().add(8) as *mut __m256i, a1);
-    for (o, &l) in out.iter_mut().zip(&lanes) {
-        *o = l as u64;
+    if !rest.is_empty() {
+        // Zeros have no bits to count.
+        let mut block = [0i32; 32];
+        block[..rest.len()].copy_from_slice(rest);
+        count(&block);
     }
 }
 
+/// [`rice_sums_planes`] for values of up to 32 bits (loud 24-bit and 32-bit
+/// audio): four byte planes instead of two.
+///
+/// # Safety
+/// AVX2 and POPCNT must be available. `out` is zeroed, has `1..=RICE_KMAX + 1`
+/// places and, unless it has all of them, every zigzagged value is below
+/// `2^(out.len() - 1)`.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
-#[target_feature(enable = "avx2")]
-unsafe fn rice_sums_avx2(res: &[i32]) -> [u64; RICE_KMAX + 1] {
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn rice_sums_planes_wide<W: SumWord>(res: &[i32], out: &mut [W]) {
     use core::arch::x86_64::*;
-    // 16 u64 accumulator lanes for k 0..15; k 16..=30 is folded from lane 15
-    // afterwards by re-scanning IF any residual is big enough to need it
-    // (rare outside high-entropy 24-bit content), so the common path stays 4
-    // shift/add register pairs per sample.
-    let sh0 = _mm256_setr_epi64x(0, 1, 2, 3);
-    let sh1 = _mm256_setr_epi64x(4, 5, 6, 7);
-    let sh2 = _mm256_setr_epi64x(8, 9, 10, 11);
-    let sh3 = _mm256_setr_epi64x(12, 13, 14, 15);
-    let mut a0 = _mm256_setzero_si256();
-    let mut a1 = _mm256_setzero_si256();
-    let mut a2 = _mm256_setzero_si256();
-    let mut a3 = _mm256_setzero_si256();
-    let mut or_acc = 0u32;
-    for &v in res {
-        let u = zigzag(v);
-        or_acc |= u;
-        let b = _mm256_set1_epi64x(u as i64);
-        a0 = _mm256_add_epi64(a0, _mm256_srlv_epi64(b, sh0));
-        a1 = _mm256_add_epi64(a1, _mm256_srlv_epi64(b, sh1));
-        a2 = _mm256_add_epi64(a2, _mm256_srlv_epi64(b, sh2));
-        a3 = _mm256_add_epi64(a3, _mm256_srlv_epi64(b, sh3));
-    }
-    let mut lanes = [0u64; 16];
-    _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, a0);
-    _mm256_storeu_si256(lanes.as_mut_ptr().add(4) as *mut __m256i, a1);
-    _mm256_storeu_si256(lanes.as_mut_ptr().add(8) as *mut __m256i, a2);
-    _mm256_storeu_si256(lanes.as_mut_ptr().add(12) as *mut __m256i, a3);
-    let mut sums = [0u64; RICE_KMAX + 1];
-    sums[..16].copy_from_slice(&lanes);
-    // High-k tail: only when some residual exceeds 16 bits after folding, and
-    // only up to the top set bit (sums above it are zero by construction).
-    if or_acc >> 16 != 0 {
-        let top = (32 - or_acc.leading_zeros() as usize).min(RICE_KMAX);
-        for &v in res {
-            let u = zigzag(v);
-            for (k, s) in sums.iter_mut().enumerate().take(top + 1).skip(16) {
-                *s += (u >> k) as u64;
+    // A full row says nothing of the bits above it.
+    let bits = if out.len() > RICE_KMAX {
+        32
+    } else {
+        out.len() - 1
+    };
+    debug_assert!(res.iter().all(|&v| u64::from(zigzag(v)) >> bits == 0));
+    let mut count = |block: &[i32; 32]| {
+        let p = block.as_ptr() as *const __m256i;
+        let fold = |i: usize| {
+            let v = _mm256_loadu_si256(p.add(i));
+            _mm256_xor_si256(_mm256_add_epi32(v, v), _mm256_srai_epi32::<31>(v))
+        };
+        let v = [fold(0), fold(1), fold(2), fold(3)];
+        let mut sum = W::default();
+        // Count bits `low..low + n`, the top one first; `bytes` holds them.
+        let mut planes = |bytes: __m256i, low: usize, n: usize| {
+            let mut bytes = _mm256_sll_epi16(bytes, _mm_cvtsi32_si128(8 - n as i32));
+            for k in (low..low + n).rev() {
+                let set = (_mm256_movemask_epi8(bytes) as u32).count_ones();
+                sum = sum + sum + W::from_u32(set);
+                if let Some(o) = out.get_mut(k) {
+                    *o += sum;
+                }
+                bytes = _mm256_add_epi8(bytes, bytes);
             }
+        };
+        // Two vectors of 16-bit halves, bits `low..low + n` (the order of the
+        // lanes does not matter to a count).
+        let byte = _mm256_set1_epi16(0xff);
+        let mut halves = |a: __m256i, b: __m256i, low: usize, n: usize| {
+            if n > 8 {
+                let (a, b) = (_mm256_srli_epi16::<8>(a), _mm256_srli_epi16::<8>(b));
+                planes(_mm256_packus_epi16(a, b), low + 8, n - 8);
+            }
+            let (a, b) = (_mm256_and_si256(a, byte), _mm256_and_si256(b, byte));
+            planes(_mm256_packus_epi16(a, b), low, n.min(8));
+        };
+        if bits > 16 {
+            let h = v.map(|v| _mm256_srli_epi32::<16>(v));
+            let (a, b) = (
+                _mm256_packus_epi32(h[0], h[1]),
+                _mm256_packus_epi32(h[2], h[3]),
+            );
+            halves(a, b, 16, bits - 16);
         }
+        let half = _mm256_set1_epi32(0xffff);
+        let h = v.map(|v| _mm256_and_si256(v, half));
+        let (a, b) = (
+            _mm256_packus_epi32(h[0], h[1]),
+            _mm256_packus_epi32(h[2], h[3]),
+        );
+        halves(a, b, 0, bits.min(16));
+    };
+    let (blocks, rest) = res.split_at(res.len() / 32 * 32);
+    for block in blocks.chunks_exact(32) {
+        count(block.try_into().expect("32 values"));
     }
-    sums
+    if !rest.is_empty() {
+        // Zeros have no bits to count.
+        let mut block = [0i32; 32];
+        block[..rest.len()].copy_from_slice(rest);
+        count(&block);
+    }
 }
 
 /// Best Rice parameter within `0..=kmax` (lowest k on ties) and its exact
@@ -1430,10 +1537,10 @@ unsafe fn rice_sums_avx2(res: &[i32]) -> [u64; RICE_KMAX + 1] {
 /// ascending scan took k + 1 -- the planner runs it on every partition of
 /// every level, twice.
 #[inline]
-fn best_k_from_sums(sums: &[u64], cnt: u64, kmax: usize) -> (u32, u64) {
+fn best_k_from_sums<W: SumWord>(sums: &[W], cnt: u64, kmax: usize) -> (u32, u64) {
     let top = kmax.min(sums.len() - 1);
-    let cost = |k: usize| sums[k] + cnt * (1 + k as u64);
-    let mean = sums[0].checked_div(cnt).unwrap_or(0);
+    let cost = |k: usize| sums[k].wide() + cnt * (1 + k as u64);
+    let mean = sums[0].wide().checked_div(cnt).unwrap_or(0);
     let mut k = ((u64::BITS - mean.leading_zeros()) as usize)
         .saturating_sub(1)
         .min(top);
@@ -1520,8 +1627,10 @@ fn max_partition_order(bs: usize, p: usize) -> u32 {
 fn plan_partitions(res: &[i32], bs: usize, p: usize, scratch: &mut EncodeScratch) -> ResidualPlan {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: guarded by the runtime AVX2 check.
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("popcnt")
+        {
+            // SAFETY: guarded by the runtime AVX2 and POPCNT checks.
             return unsafe { plan_partitions_avx2(res, bs, p, scratch) };
         }
     }
@@ -1532,14 +1641,126 @@ fn plan_partitions(res: &[i32], bs: usize, p: usize, scratch: &mut EncodeScratch
 /// over the whole residual) ran at the SSE2 baseline, 15 instructions per 8
 /// samples, and the finest-level kernels now inline into it. Same body.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt")]
 unsafe fn plan_partitions_avx2(
     res: &[i32],
     bs: usize,
     p: usize,
     scratch: &mut EncodeScratch,
 ) -> ResidualPlan {
+    let bits = rice_stride(res) - 1;
+    if bits <= 16 && bits as u32 + (usize::BITS - bs.leading_zeros()) <= 31 {
+        return plan_rows16_avx2(res, bs, p, bits, &mut scratch.words);
+    }
     plan_partitions_body(res, bs, p, scratch)
+}
+
+/// [`plan_rows`] for zigzagged values below 2^16: a row is the sums for k =
+/// 0..=15 in two vectors, so a partition's costs, their minimum and the first k
+/// that has it take a fixed two dozen instructions, and so does a merge with
+/// its neighbour a handful. (At k = 16 every sum is zero and the cost no less
+/// than at 15, so 16 never wins.)
+///
+/// # Safety
+/// AVX2 and POPCNT must be available. Every zigzagged value is below `2^bits`,
+/// `bits <= 16`, and `bs · 2^bits` is below 2^31, so a cost fits `u32`.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn plan_rows16_avx2(
+    res: &[i32],
+    bs: usize,
+    p: usize,
+    bits: usize,
+    words: &mut Vec<u64>,
+) -> ResidualPlan {
+    use core::arch::x86_64::*;
+    const COLS: usize = 16;
+    let max_po = max_partition_order(bs, p);
+    let parts = 1usize << max_po;
+    let sums: &mut [u32] = zeroed(words, parts * COLS);
+    // The first partition is shorter by the `p` warm-up samples.
+    let (first, rest) = res.split_at((bs >> max_po) - p);
+    let mut rows = sums.chunks_exact_mut(COLS);
+    rice_sums_planes(first, bits, rows.next().expect("a partition"));
+    for (row, part) in rows.zip(rest.chunks_exact(bs >> max_po)) {
+        rice_sums_planes(part, bits, row);
+    }
+
+    let per_k = [
+        _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 8),
+        _mm256_setr_epi32(9, 10, 11, 12, 13, 14, 15, 16),
+    ];
+    let load = |row: *const u32| {
+        let row = row as *const __m256i;
+        [_mm256_loadu_si256(row), _mm256_loadu_si256(row.add(1))]
+    };
+    let mut ks = [[0u32; 1 << MAX_PARTITION_ORDER]; 2];
+    let mut best = ResidualPlan {
+        method: 0,
+        partition_order: 0,
+        ks: Vec::with_capacity(parts),
+        bits: u64::MAX,
+    };
+    for po in (0..=max_po).rev() {
+        let n = 1usize << po;
+        // Rows `0..n` are within the `parts` rows of `sums`.
+        let sums = &mut sums[..n * COLS];
+        let cnt = bs >> po;
+        let params = |cnt: usize| {
+            let cnt = _mm256_set1_epi32(cnt as i32);
+            per_k.map(|k| _mm256_mullo_epi32(k, cnt))
+        };
+        let (all, mut param_cost) = (params(cnt), params(cnt - p));
+        let (mut bits0, mut bits1) = (0u64, 0u64);
+        for part in 0..n {
+            let row = load(sums.as_ptr().add(part * COLS));
+            let c0 = _mm256_add_epi32(row[0], param_cost[0]);
+            let c1 = _mm256_add_epi32(row[1], param_cost[1]);
+            param_cost = all;
+            let m = _mm256_min_epu32(c0, c1);
+            let m = _mm_min_epu32(_mm256_castsi256_si128(m), _mm256_extracti128_si256::<1>(m));
+            let m = _mm_min_epu32(m, _mm_shuffle_epi32::<0b01_00_11_10>(m));
+            let m = _mm_min_epu32(m, _mm_shuffle_epi32::<0b10_11_00_01>(m));
+            let least = _mm256_broadcastd_epi32(m);
+            let at = |c| _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(c, least)));
+            let k = (at(c0) | at(c1) << 8).trailing_zeros();
+            let cost = u64::from(_mm_cvtsi128_si32(m) as u32);
+            ks[1][part] = k;
+            bits1 += cost;
+            // Method 0 stops at k = 14.
+            let (k, cost) = if k as usize <= RICE_KMAX_M0 {
+                (k, cost)
+            } else {
+                let cnt = if part == 0 { cnt - p } else { cnt };
+                best_k_from_sums(&sums[part * COLS..][..COLS], cnt as u64, RICE_KMAX_M0)
+            };
+            ks[0][part] = k;
+            bits0 += cost;
+        }
+        // A parameter is 4 bits with method 0 and 5 with method 1.
+        bits0 += 4 * n as u64;
+        bits1 += 5 * n as u64;
+        let method = u32::from(bits1 < bits0);
+        let bits = bits0.min(bits1);
+        // `<=` from the finest level down: the lowest order wins a tie.
+        if bits <= best.bits {
+            best.method = method;
+            best.partition_order = po;
+            best.bits = bits;
+            best.ks.clear();
+            best.ks.extend_from_slice(&ks[method as usize][..n]);
+        }
+        // Row i = row 2i + row 2i + 1, for the next level; ascending, so a row
+        // is read before it is written.
+        for i in 0..n / 2 {
+            let pair = sums.as_mut_ptr().add(2 * i * COLS);
+            let (a, b) = (load(pair), load(pair.add(COLS)));
+            let to = sums.as_mut_ptr().add(i * COLS) as *mut __m256i;
+            _mm256_storeu_si256(to, _mm256_add_epi32(a[0], b[0]));
+            _mm256_storeu_si256(to.add(1), _mm256_add_epi32(a[1], b[1]));
+        }
+    }
+    best
 }
 
 #[inline(always)]
@@ -1549,25 +1770,38 @@ fn plan_partitions_body(
     p: usize,
     scratch: &mut EncodeScratch,
 ) -> ResidualPlan {
+    let EncodeScratch {
+        words, ks0, ks1, ..
+    } = scratch;
+    let stride = rice_stride(res);
+    // Below a full row every value is below 2^(stride - 1), and a sum has at
+    // most `bs` of them.
+    let count_bits = usize::BITS - bs.leading_zeros();
+    if stride <= RICE_KMAX && stride as u32 - 1 + count_bits <= 32 {
+        plan_rows::<u32>(res, bs, p, stride, words, ks0, ks1)
+    } else {
+        plan_rows::<u64>(res, bs, p, stride, words, ks0, ks1)
+    }
+}
+
+/// [`plan_partitions`] over sums of one word size, in `words`; `ks0` and `ks1`
+/// are scratch as well. All three belong to the encoder and are reused for
+/// every plan of its life.
+#[inline(always)]
+fn plan_rows<W: SumWord>(
+    res: &[i32],
+    bs: usize,
+    p: usize,
+    stride: usize,
+    words: &mut Vec<u64>,
+    ks0: &mut Vec<u32>,
+    ks1: &mut Vec<u32>,
+) -> ResidualPlan {
     let max_po = max_partition_order(bs, p);
     let finest_parts = 1usize << max_po;
     let finest_size = bs >> max_po;
-
-    // Partition-sum scratch and the two per-level Rice-parameter buffers are
-    // all encoder-owned and reused across every plan for the encoder's life.
-    // The sums were a fresh `Vec` per call on the no_std path (no
-    // thread-local) — the largest single analysis allocation — and ks0/ks1
-    // were a fresh pair per plan. Disjoint fields, so borrowed together.
-    let EncodeScratch {
-        words: sums,
-        ks0,
-        ks1,
-        ..
-    } = scratch;
     {
-        let stride = rice_stride(res);
-        regrow(sums, finest_parts * stride);
-        sums.resize(finest_parts * stride, 0);
+        let sums: &mut [W] = zeroed(words, finest_parts * stride);
         let mut idx = 0usize;
         for (part, row) in sums.chunks_exact_mut(stride).enumerate() {
             let cnt = if part == 0 {
@@ -1691,6 +1925,38 @@ fn write_partitioned_residual(
 // LPC
 // ---------------------------------------------------------------------------
 
+/// The shared word buffer as `len` zeroed words of another size, with only as
+/// much of it in use as they take.
+fn zeroed<W: SumWord>(words: &mut Vec<u64>, len: usize) -> &mut [W] {
+    let used = (len * size_of::<W>()).div_ceil(size_of::<u64>());
+    regrow(words, used);
+    words.resize(used, 0);
+    // SAFETY: `words` holds at least `len` words of `W`'s size, initialised, and
+    // a `SumWord` is an integer no stricter aligned than `u64`.
+    unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), len) }
+}
+
+/// The shared word buffer as room for `len` `u32`s, not yet written.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+fn room(words: &mut Vec<u64>, len: usize) -> &mut [MaybeUninit<u32>] {
+    regrow(words, len.div_ceil(2));
+    // SAFETY: the capacity is at least `len` `u32`s, suitably aligned, and
+    // `MaybeUninit` asks nothing of what is in it.
+    unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), len) }
+}
+
+/// Every sample after the first with the one before it, through `part`, as
+/// [`halves`]; the first with a zero.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[inline(always)]
+fn pair_up(samples: &[i32], part: impl Fn(i32) -> i32, out: &mut [MaybeUninit<u32>]) {
+    assert_eq!(samples.len(), out.len());
+    out[0].write(halves(part(samples[0]), 0));
+    for (o, w) in out[1..].iter_mut().zip(samples.windows(2)) {
+        o.write(halves(part(w[1]), part(w[0])));
+    }
+}
+
 /// Empty `buf` and make room for `len` words. When it has to grow, the old
 /// allocation is freed first: its contents are dead, and a grow through
 /// `realloc` would hold old and new at once — on a first-fit embedded heap
@@ -1758,51 +2024,232 @@ fn autocorrelation_body<T: TaperWord>(
     // buffers, reused across every subframe analysis. Result in
     // `scratch.autoc`.
     let w = &mut scratch.words;
-    let (h, t, n) = (win.head.len(), win.tail.len(), samples.len());
-    regrow(w, n);
-    // Normalisation shift, from the samples: |x| = |s|·q < 2^(bits(s) + Q),
-    // so `x >> sh` is at most 2^b in magnitude. (Derived from the samples
-    // rather than from a pass over the products, and fused into the one
-    // windowing pass below.)
-    let lg = usize::BITS - n.saturating_sub(1).leading_zeros(); // ⌈log2 n⌉
-    let b = (62 - lg) / 2;
+    regrow(w, samples.len());
     let big = samples.iter().fold(0u32, |a, &s| a | s.unsigned_abs());
-    let q_bits = T::Q;
-    let sh = (u32::BITS - big.leading_zeros() + q_bits).saturating_sub(b);
-    // |s| <= 2^31 (32-bit encode), q <= 2^30: every s·q fits i64.
-    w.extend(
-        samples[..h]
-            .iter()
-            .zip(win.head)
-            .map(|(&s, &q)| ((s as i64 * q.widen()) >> sh) as u64),
-    );
-    // The flat middle, (s << Q) >> sh, as one shift of s.
-    if sh <= q_bits {
-        let up = q_bits - sh;
-        w.extend(samples[h..n - t].iter().map(|&s| ((s as i64) << up) as u64));
-    } else {
-        let down = sh - q_bits;
-        w.extend(
-            samples[h..n - t]
-                .iter()
-                .map(|&s| ((s >> down) as i64) as u64),
-        );
-    }
-    w.extend(
-        samples[n - t..]
-            .iter()
-            .zip(win.tail)
-            .map(|(&s, &q)| ((s as i64 * q.widen()) >> sh) as u64),
-    );
+    let sh = window_shift(samples.len(), big, T::Q);
+    window_samples(samples, win, sh, w);
     let mut sums = [0i64; 33];
     let sums = &mut sums[..=max_order];
     autocorr_int(w, sums);
-    // x = s·w·2^(Q−sh), so Σ x·x' = Σ (s·w)(s'·w') · 2^(2Q−2sh).
+    scale_lags(sums, sh, T::Q, &mut scratch.autoc);
+    big
+}
+
+/// Normalisation shift of a block of `n` samples whose magnitudes OR to `big`:
+/// `|x| = |s|·q < 2^(bits(s) + Q)`, so `x >> shift` is at most 2^b in magnitude
+/// with `2b + ⌈log2 n⌉ ≤ 62`.
+fn window_shift(n: usize, big: u32, q_bits: u32) -> u32 {
+    let lg = usize::BITS - n.saturating_sub(1).leading_zeros(); // ⌈log2 n⌉
+    let b = (62 - lg) / 2;
+    (u32::BITS - big.leading_zeros() + q_bits).saturating_sub(b)
+}
+
+/// Append `samples` under `win`, shifted right by `sh`, to `w`.
+#[inline(always)]
+fn window_samples<T: TaperWord>(samples: &[i32], win: Window<'_, T>, sh: u32, w: &mut Vec<u64>) {
+    let (h, t, n) = (win.head.len(), win.tail.len(), samples.len());
+    // |s| <= 2^31 (32-bit encode), q <= 2^30: every s·q fits i64.
+    let taper = |(&s, &q): (&i32, &T)| ((s as i64 * q.widen()) >> sh) as u64;
+    w.extend(samples[..h].iter().zip(win.head).map(taper));
+    // The flat middle, (s << Q) >> sh, as one shift of s.
+    let middle = &samples[h..n - t];
+    if sh <= T::Q {
+        let up = T::Q - sh;
+        w.extend(middle.iter().map(|&s| ((s as i64) << up) as u64));
+    } else {
+        let down = sh - T::Q;
+        w.extend(middle.iter().map(|&s| ((s >> down) as i64) as u64));
+    }
+    w.extend(samples[n - t..].iter().zip(win.tail).map(taper));
+}
+
+/// The lag sums as the float autocorrelation they stand for: `x = s·w·2^(Q−sh)`,
+/// so `Σ x·x' = Σ (s·w)(s'·w') · 2^(2Q−2sh)`.
+fn scale_lags(sums: &[i64], sh: u32, q_bits: u32, autoc: &mut Vec<f64>) {
     let scale = pow2(2 * sh as i32 - 2 * q_bits as i32);
-    let autoc = &mut scratch.autoc;
     autoc.clear();
     autoc.extend(sums.iter().map(|&v| v as f64 * scale));
-    big
+}
+
+/// The lag sums of a block's middle, where its first window is flat. The second
+/// window's tapers are shorter, so it is flat there too and has the same ones.
+struct FlatMiddle {
+    /// Samples before and after the middle.
+    head: usize,
+    tail: usize,
+    /// OR of `|s|` over the whole block.
+    peak: u32,
+    sums: [i64; LPC_MAX_ORDER + 1],
+}
+
+/// [`autocorrelation`] for the windows of one block in turn, widest tapers
+/// first: the first call leaves the middle's sums in `flat`, and the later ones
+/// only go over the edges.
+fn autocorrelation_shared(
+    samples: &[i32],
+    max_order: usize,
+    win: Window<'_>,
+    scratch: &mut EncodeScratch,
+    flat: &mut Option<FlatMiddle>,
+) -> u32 {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: guarded by the runtime AVX2 check.
+        return unsafe { autocorrelation_shared_avx2(samples, max_order, win, scratch, flat) };
+    }
+    autocorrelation_shared_body(samples, max_order, win, scratch, flat)
+}
+
+/// [`autocorrelation_shared`] compiled for AVX2 (see [`autocorrelation_avx2`]).
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2")]
+unsafe fn autocorrelation_shared_avx2(
+    samples: &[i32],
+    max_order: usize,
+    win: Window<'_>,
+    scratch: &mut EncodeScratch,
+    flat: &mut Option<FlatMiddle>,
+) -> u32 {
+    autocorrelation_shared_body(samples, max_order, win, scratch, flat)
+}
+
+#[inline(always)]
+fn autocorrelation_shared_body(
+    samples: &[i32],
+    max_order: usize,
+    win: Window<'_>,
+    scratch: &mut EncodeScratch,
+    flat: &mut Option<FlatMiddle>,
+) -> u32 {
+    let (n, (h, t)) = (samples.len(), (win.head.len(), win.tail.len()));
+    let w = &mut scratch.words;
+    let mut sums = [0i64; LPC_MAX_ORDER + 1];
+    let sums = &mut sums[..=max_order];
+    let (peak, sh) = match flat {
+        Some(f) if h <= f.head && t <= f.tail => {
+            let sh = window_shift(n, f.peak, WIN_Q);
+            sums.copy_from_slice(&f.sums[..=max_order]);
+            // Each edge with the `max_order` samples next to it.
+            let head = Window { tail: &[], ..win };
+            regrow(w, f.head + max_order);
+            window_samples(&samples[..f.head + max_order], head, sh, w);
+            edge_lags::<true>(w, f.head, sums);
+            let tail = Window { head: &[], ..win };
+            regrow(w, f.tail + max_order);
+            window_samples(&samples[n - f.tail - max_order..], tail, sh, w);
+            edge_lags::<false>(w, f.tail, sums);
+            (f.peak, sh)
+        }
+        // No pair of samples may reach from one edge into the other.
+        _ if n - h - t > max_order => {
+            let peak = samples.iter().fold(0u32, |a, &s| a | s.unsigned_abs());
+            let sh = window_shift(n, peak, WIN_Q);
+            regrow(w, n);
+            window_samples(samples, win, sh, w);
+            autocorr_int(&w[h..n - t], sums);
+            let mut f = FlatMiddle {
+                head: h,
+                tail: t,
+                peak,
+                sums: [0; LPC_MAX_ORDER + 1],
+            };
+            f.sums[..=max_order].copy_from_slice(sums);
+            *flat = Some(f);
+            edge_lags::<true>(w, h, sums);
+            edge_lags::<false>(w, t, sums);
+            (peak, sh)
+        }
+        _ => return autocorrelation_body(samples, max_order, win, scratch),
+    };
+    scale_lags(sums, sh, WIN_Q, &mut scratch.autoc);
+    peak
+}
+
+/// Add to `out[lag]` the products of one edge of `x`, as [`autocorr_int`]: with
+/// `AFTER`, each of the first `len` samples times the one `lag` after it, and
+/// without, each of the last `len` times the one `lag` before.
+#[inline(always)]
+fn edge_lags<const AFTER: bool>(x: &[u64], len: usize, out: &mut [i64]) {
+    // The partner is always there.
+    assert!(len + out.len() <= x.len() + 1);
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if out.len() <= 13 && std::arch::is_x86_feature_detected!("avx2") {
+        macro_rules! lags {
+            ($($k:literal)+) => {
+                match out.len() {
+                    // SAFETY: AVX2 was just detected, the bounds asserted above.
+                    $($k => unsafe { edge_lags_avx2::<$k, AFTER>(x, len, out) },)+
+                    _ => {}
+                }
+            };
+        }
+        return lags!(1 2 3 4 5 6 7 8 9 10 11 12 13);
+    }
+    edge_lags_scalar::<AFTER>(x, len, out);
+}
+
+fn edge_lags_scalar<const AFTER: bool>(x: &[u64], len: usize, out: &mut [i64]) {
+    let mul = |(&a, &b): (&u64, &u64)| a as i32 as i64 * b as i32 as i64;
+    let n = x.len();
+    for (lag, o) in out.iter_mut().enumerate() {
+        let (edge, partner) = if AFTER {
+            (&x[..len], &x[lag..lag + len])
+        } else {
+            (&x[n - len..], &x[n - len - lag..n - lag])
+        };
+        *o += edge.iter().zip(partner).map(mul).sum::<i64>();
+    }
+}
+
+/// # Safety
+/// AVX2 must be available, `out.len() == K` and `len + K <= x.len() + 1`.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2")]
+unsafe fn edge_lags_avx2<const K: usize, const AFTER: bool>(
+    x: &[u64],
+    len: usize,
+    out: &mut [i64],
+) {
+    use core::arch::x86_64::*;
+    let from = x.as_ptr().add(if AFTER { 0 } else { x.len() - len });
+    let mut acc = [_mm256_setzero_si256(); K];
+    macro_rules! step {
+        ($at:expr) => {
+            let at = $at;
+            let y = _mm256_loadu_si256(at as *const __m256i);
+            for (j, a) in acc.iter_mut().enumerate() {
+                let partner = if AFTER { at.add(j) } else { at.sub(j) };
+                let x = _mm256_loadu_si256(partner as *const __m256i);
+                *a = _mm256_add_epi64(*a, _mm256_mul_epi32(x, y));
+            }
+        };
+    }
+    let mut done = 0;
+    // As in `lag_group`.
+    if K <= 10 {
+        while done + 8 <= len {
+            step!(from.add(done));
+            step!(from.add(done + 4));
+            done += 8;
+        }
+    }
+    while done + 4 <= len {
+        step!(from.add(done));
+        done += 4;
+    }
+    for (j, (o, a)) in out.iter_mut().zip(acc).enumerate() {
+        let mut lanes = [0i64; 4];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, a);
+        *o += lanes.iter().sum::<i64>();
+        for i in done..len {
+            let partner = if AFTER {
+                from.add(i + j)
+            } else {
+                from.add(i).sub(j)
+            };
+            *o += *from.add(i) as i32 as i64 * *partner as i32 as i64;
+        }
+    }
 }
 
 /// `2^e` as an f64, exactly (normal range only).
@@ -1873,24 +2320,22 @@ fn autocorr_int_scalar(w: &[u64], out: &mut [i64]) {
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx2")]
 unsafe fn autocorr_int_avx2(w: &[u64], out: &mut [i64]) {
-    // Lags in groups of up to eight: each group loads `x[i]` once for all of
-    // its lags, and eight accumulators plus the shared load fit the sixteen
-    // ymm registers. Groups of four split level 5's nine lags 4+4+1, the last
-    // group reloading every sample for one multiply-add; now 8+1, and level
-    // 8's thirteen 8+5 instead of 4+4+4+1.
+    // Lags in groups of up to thirteen: each group loads `x[i]` once for all of
+    // its lags, and thirteen accumulators, that load and one product are the
+    // most that fit the sixteen ymm registers. So the nine lags of level 5 and
+    // the thirteen of level 8 are one pass over the samples each.
     let mut lag0 = 0;
     while lag0 < out.len() {
-        let k = (out.len() - lag0).min(8);
-        match k {
-            1 => lag_group::<1>(w, lag0, out),
-            2 => lag_group::<2>(w, lag0, out),
-            3 => lag_group::<3>(w, lag0, out),
-            4 => lag_group::<4>(w, lag0, out),
-            5 => lag_group::<5>(w, lag0, out),
-            6 => lag_group::<6>(w, lag0, out),
-            7 => lag_group::<7>(w, lag0, out),
-            _ => lag_group::<8>(w, lag0, out),
+        let k = (out.len() - lag0).min(13);
+        macro_rules! group {
+            ($($k:literal)+) => {
+                match k {
+                    $($k => lag_group::<$k>(w, lag0, out),)+
+                    _ => unreachable!("at most 13 lags"),
+                }
+            };
         }
+        group!(1 2 3 4 5 6 7 8 9 10 11 12 13);
         lag0 += k;
     }
 }
@@ -1904,22 +2349,38 @@ unsafe fn lag_group<const K: usize>(w: &[u64], lag0: usize, out: &mut [i64]) {
     let n = w.len();
     let p = w.as_ptr();
     let m = n - (lag0 + K - 1);
-    let chunks = m / 4;
     let mut acc = [_mm256_setzero_si256(); K];
-    for c in 0..chunks {
-        let i = c * 4;
-        let y = _mm256_loadu_si256(p.add(i) as *const __m256i);
-        for (j, a) in acc.iter_mut().enumerate() {
-            let x = _mm256_loadu_si256(p.add(lag0 + j + i) as *const __m256i);
-            *a = _mm256_add_epi64(*a, _mm256_mul_epi32(x, y));
+    // A macro, not a closure, which stayed out of line for the widest groups
+    // with the sums in memory.
+    macro_rules! step {
+        ($at:expr) => {
+            let at = $at;
+            let y = _mm256_loadu_si256(at as *const __m256i);
+            for (j, a) in acc.iter_mut().enumerate() {
+                let x = _mm256_loadu_si256(at.add(lag0 + j) as *const __m256i);
+                *a = _mm256_add_epi64(*a, _mm256_mul_epi32(x, y));
+            }
+        };
+    }
+    let mut done = 0;
+    // Two vectors a trip halve the loop's own share, but need the registers.
+    if K <= 10 {
+        while done + 8 <= m {
+            step!(p.add(done));
+            step!(p.add(done + 4));
+            done += 8;
         }
+    }
+    while done + 4 <= m {
+        step!(p.add(done));
+        done += 4;
     }
     for (j, a) in acc.iter().enumerate() {
         let lag = lag0 + j;
         let mut lanes = [0i64; 4];
         _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, *a);
         let mut sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
-        for i in chunks * 4..n - lag {
+        for i in done..n - lag {
             sum += (w[lag + i] as i32 as i64) * (w[i] as i32 as i64);
         }
         out[lag] = sum;
@@ -2029,167 +2490,229 @@ fn quantize_lpc(lpc: &[f64], precision: u32) -> Option<(Vec<i32>, i32)> {
 /// LPC residual using the quantized coefficients — exact arithmetic the
 /// decoder inverts, so it round-trips losslessly.
 ///
-/// The AVX2 path runs the dot products in f64 FMA lanes: with |sample| < 2^25
-/// and 15-bit (sign included) coefficients every product is < 2^39 and every
-/// partial sum of ≤32 terms is < 2^44 — integers well inside f64's exact range, so
-/// FMA ordering cannot change a bit, and `floor(sum · 2^-shift)` equals the
-/// arithmetic shift (gated by `lpc_residual_avx2_matches_scalar`).
-fn lpc_residual(samples: &[i32], qlp: &[i32], shift: i32, order: usize, peak: u32) -> Vec<i32> {
+/// The vector kernels sum in `i32` lanes, two taps to a `vpmaddwd`. Samples
+/// that fit `i16` go in whole when `Σ|c|` times their peak proves every partial
+/// sum does too. Anything wider is split into its low 12 bits and the rest,
+/// which are summed apart: with coefficients below 2^15, at most 12 of them and
+/// samples below 2^25 both sums stay below 2^31, and they combine exactly (see
+/// [`lpc_residual_split`]). Gated by `lpc_residual_avx2_matches_scalar`.
+fn lpc_residual(
+    samples: &[i32],
+    qlp: &[i32],
+    shift: i32,
+    order: usize,
+    peak: u32,
+    pairs: &mut Vec<u64>,
+) -> Vec<i32> {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if samples.len() > order + 8
+        && order <= LPC_MAX_ORDER
+        && std::arch::is_x86_feature_detected!("avx2")
     {
-        // Exactness: the vector path converts the prediction to i32 with
-        // `cvtpd_epi32`, which is exact only inside i32 (the scalar form and
-        // the decoder wrap). When the block bound `Σ|c|·2^25 >> shift < 2^31`
-        // proves every prediction is inside, the plain kernel runs. When it
-        // does not -- sharp predictors on high-rate audio fail it while their
-        // real predictions stay sample-sized -- the CHECKED kernel tests each
-        // vector of four and recomputes the rare one outside i32 the scalar
-        // way. Those blocks used to fall to the i64 scalar loop outright (11%
-        // of a 96 kHz encode). Two kernels rather than one checked one: the
-        // check measured +22 instructions a vector on blocks that need none.
-        if samples.len() > order + 8
-            && std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
-            let sum_abs: i64 = qlp[..order].iter().map(|&c| (c as i64).abs()).sum();
-            // Integer lanes when every partial sum provably fits i32 (the
-            // bound the scalar 32-bit path uses, from the block's own peak):
-            // eight samples a vector and one multiply-add per tap, where the
-            // f64 path converts and fuses four at a time. 16-bit content
-            // almost always qualifies.
-            if (sum_abs as u64) << (u32::BITS - peak.leading_zeros()) < 1u64 << 31 {
-                // SAFETY: AVX2 checked above; the i32 bound just proven.
-                return unsafe { lpc_residual_avx2_i32(samples, qlp, shift, order) };
-            }
-            // SAFETY: guarded by the runtime AVX2+FMA check.
-            return unsafe {
-                if (sum_abs << 25) >> shift < (1i64 << 31) {
-                    lpc_residual_avx2::<false>(samples, qlp, shift, order)
-                } else {
-                    lpc_residual_avx2::<true>(samples, qlp, shift, order)
-                }
-            };
+        let sum_abs: u64 = qlp[..order].iter().map(|&c| c.unsigned_abs() as u64).sum();
+        let bits = u32::BITS - peak.leading_zeros();
+        if bits <= 15 && sum_abs << bits < 1 << 31 {
+            // SAFETY: AVX2 checked above, the bounds just proven.
+            return unsafe { lpc_residual_pairs(samples, qlp, shift, order, pairs) };
+        }
+        if bits <= 27 && sum_abs << bits.saturating_sub(SPLIT_BITS).max(SPLIT_BITS) < 1 << 31 {
+            // SAFETY: AVX2 checked above, the bounds just proven.
+            return unsafe { lpc_residual_split(samples, qlp, shift, order, pairs) };
         }
     }
+    let _ = pairs; // only the vector kernels need it
     lpc_residual_scalar(samples, qlp, shift, order, peak)
 }
 
-/// The LPC residual in eight i32 lanes, for blocks where
-/// `Σ|c| · 2^bits(peak) < 2^31` (checked by the caller): every partial sum is
-/// then exact in i32, so `mullo`/`add` equal the i64 arithmetic and the
-/// arithmetic shift is the decoder's `sum >> shift`.
+/// Tap pairs of the longest predictor.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+const TAP_PAIRS: usize = LPC_MAX_ORDER.div_ceil(2);
+
+/// Two neighbouring samples or coefficients as the `i16` halves of one word.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[inline(always)]
+fn halves(first: i32, second: i32) -> u32 {
+    (first as u32 & 0xffff) | (second as u32) << 16
+}
+
+/// The coefficients in pairs, one pair to a vector. The last of an odd order is
+/// paired with a zero, so what stands before the first sample does not matter.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx2")]
-unsafe fn lpc_residual_avx2_i32(
+unsafe fn tap_pairs(qlp: &[i32]) -> [core::arch::x86_64::__m256i; TAP_PAIRS] {
+    use core::arch::x86_64::*;
+    let mut taps = [_mm256_setzero_si256(); TAP_PAIRS];
+    for (t, c) in taps.iter_mut().zip(qlp.chunks(2)) {
+        *t = _mm256_set1_epi32(halves(c[0], c.get(1).copied().unwrap_or(0)) as i32);
+    }
+    taps
+}
+
+/// The LPC residual for samples that fit `i16`: one `vpmaddwd` takes two taps in
+/// each of eight lanes, over an array that holds every sample with the one
+/// before it. `pairs` is scratch.
+///
+/// # Safety
+/// AVX2 must be available, `order` in `1..=LPC_MAX_ORDER`, every |sample| below
+/// 2^15 and `Σ|c|` times their bound below 2^31.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2")]
+unsafe fn lpc_residual_pairs(
     samples: &[i32],
     qlp: &[i32],
     shift: i32,
     order: usize,
+    pairs: &mut Vec<u64>,
 ) -> Vec<i32> {
     use core::arch::x86_64::*;
+
+    /// `out[i] = x[i] - (Σ c·x >> shift)` for `i` in `order..`, whole vectors
+    /// only; returns where it stopped. `T` pairs of taps.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn run<const T: usize>(
+        x: &[i32],
+        pairs: *const u32,
+        taps: &[__m256i; TAP_PAIRS],
+        shift: i32,
+        order: usize,
+        out: *mut i32,
+    ) -> usize {
+        let taps: &[__m256i; T] = taps[..T].try_into().expect("T pairs");
+        let shift = _mm_cvtsi32_si128(shift);
+        let mut i = order;
+        while i + 8 <= x.len() {
+            let mut sum = _mm256_setzero_si256();
+            for (t, &c) in taps.iter().enumerate() {
+                let x = _mm256_loadu_si256(pairs.add(i - 1 - 2 * t) as *const __m256i);
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(x, c));
+            }
+            let x = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
+            let r = _mm256_sub_epi32(x, _mm256_sra_epi32(sum, shift));
+            _mm256_storeu_si256(out.add(i - order) as *mut __m256i, r);
+            i += 8;
+        }
+        i
+    }
+
     let n = samples.len();
+    let pairs = room(pairs, n);
+    pair_up(samples, |s| s, pairs);
+    let taps = tap_pairs(&qlp[..order]);
     let mut res: Vec<i32> = Vec::with_capacity(n - order);
     let out = res.as_mut_ptr();
-    let mut coeffs = [_mm256_setzero_si256(); 32];
-    for j in 0..order {
-        coeffs[j] = _mm256_set1_epi32(qlp[j]);
+    let x = pairs.as_ptr().cast();
+    let done = match order.div_ceil(2) {
+        1 => run::<1>(samples, x, &taps, shift, order, out),
+        2 => run::<2>(samples, x, &taps, shift, order, out),
+        3 => run::<3>(samples, x, &taps, shift, order, out),
+        4 => run::<4>(samples, x, &taps, shift, order, out),
+        5 => run::<5>(samples, x, &taps, shift, order, out),
+        _ => run::<6>(samples, x, &taps, shift, order, out),
+    };
+    // SAFETY: `order..done` were written just now.
+    res.set_len(done - order);
+    for i in done..n {
+        let sum: i32 = (0..order).map(|j| qlp[j] * samples[i - 1 - j]).sum();
+        res.push(samples[i] - (sum >> shift));
     }
-    let sh = _mm_cvtsi32_si128(shift);
-    let p = samples.as_ptr();
-    let mut i = order;
-    while i + 8 <= n {
-        let mut sum = _mm256_setzero_si256();
-        for (j, &c) in coeffs[..order].iter().enumerate() {
-            let x = _mm256_loadu_si256(p.add(i - 1 - j) as *const __m256i);
-            sum = _mm256_add_epi32(sum, _mm256_mullo_epi32(x, c));
-        }
-        let pred = _mm256_sra_epi32(sum, sh);
-        let s = _mm256_loadu_si256(p.add(i) as *const __m256i);
-        _mm256_storeu_si256(
-            out.add(i - order) as *mut __m256i,
-            _mm256_sub_epi32(s, pred),
-        );
-        i += 8;
-    }
-    for j in i..n {
-        let mut sum: i32 = 0;
-        for (k, &c) in qlp[..order].iter().enumerate() {
-            sum += c * *p.add(j - 1 - k);
-        }
-        *out.add(j - order) = (*p.add(j)).wrapping_sub(sum >> shift);
-    }
-    // SAFETY: slots 0..n - order were each written above.
-    res.set_len(n - order);
     res
 }
 
+/// Where [`lpc_residual_split`] cuts a sample in two.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn lpc_residual_avx2<const CHECK: bool>(
+const SPLIT_BITS: u32 = 12;
+
+/// The LPC residual for wider samples. With `s = hi · 2^12 + lo`, `0 <= lo <
+/// 2^12`, the prediction sum is `H · 2^12 + L` of the sums over the halves, and
+/// shifting it right by `n` gives `(H + (L >> 12)) >> (n - 12)` from 12 up and
+/// `(H << (12 - n)) + (L >> n)` below: the floor of the whole sum, modulo 2^32
+/// as the decoder takes it. `pairs` is scratch.
+///
+/// # Safety
+/// AVX2 must be available, `order` in `1..=LPC_MAX_ORDER`, every |sample| below
+/// 2^27 and `Σ|c|` times the bound of either half below 2^31.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2")]
+unsafe fn lpc_residual_split(
     samples: &[i32],
     qlp: &[i32],
     shift: i32,
     order: usize,
+    pairs: &mut Vec<u64>,
 ) -> Vec<i32> {
     use core::arch::x86_64::*;
-    let n = samples.len();
-    let mut res: Vec<i32> = Vec::with_capacity(n - order);
-    // Every slot `0..n - order` is written exactly once below, straight into
-    // the reserved buffer (one 16-byte store per four), and the length is set
-    // at the end. `extend_from_slice` per four paid a capacity check and a
-    // copy through a stack array each time. The coefficient broadcasts are
-    // made once, not once per tap per vector.
-    let out = res.as_mut_ptr();
-    let mut coeffs = [_mm256_setzero_pd(); 32];
-    for j in 0..order {
-        coeffs[j] = _mm256_set1_pd(qlp[j] as f64);
-    }
-    let scale = _mm256_set1_pd(math::exp2(-(shift as f64))); // 2^-shift, exact
-    let hi = _mm256_set1_pd(i32::MAX as f64);
-    let lo = _mm256_set1_pd(i32::MIN as f64);
-    let p = samples.as_ptr();
-    let mut i = order;
-    while i + 4 <= n {
-        let mut sum = _mm256_setzero_pd();
-        for (j, &c) in coeffs[..order].iter().enumerate() {
-            let x = _mm256_cvtepi32_pd(_mm_loadu_si128(p.add(i - 1 - j) as *const __m128i));
-            sum = _mm256_fmadd_pd(x, c, sum);
-        }
-        // pred = floor(sum / 2^shift) == sum >> shift (arithmetic).
-        let pred = _mm256_floor_pd(_mm256_mul_pd(sum, scale));
-        // `cvtpd_epi32` is exact for an integral pred inside i32; outside it
-        // the scalar form wraps where the conversion would not, so those four
-        // go the scalar way (the decoder's arithmetic).
-        if CHECK
-            && _mm256_movemask_pd(_mm256_or_pd(
-                _mm256_cmp_pd::<_CMP_GT_OQ>(pred, hi),
-                _mm256_cmp_pd::<_CMP_LT_OQ>(pred, lo),
-            )) != 0
-        {
-            for j in i..i + 4 {
-                let mut sum: i64 = 0;
-                for (k, &c) in qlp[..order].iter().enumerate() {
-                    sum += c as i64 * *p.add(j - 1 - k) as i64;
-                }
-                *out.add(j - order) = (*p.add(j)).wrapping_sub((sum >> shift) as i32);
+
+    /// As `run` in [`lpc_residual_pairs`], over the pairs of low and of high
+    /// halves.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn run<const T: usize, const SHORT: bool>(
+        x: &[i32],
+        (low, high): (*const u32, *const u32),
+        taps: &[__m256i; TAP_PAIRS],
+        shift: u32,
+        order: usize,
+        out: *mut i32,
+    ) -> usize {
+        let taps: &[__m256i; T] = taps[..T].try_into().expect("T pairs");
+        let rest = _mm_cvtsi32_si128(shift.abs_diff(SPLIT_BITS) as i32);
+        let shift = _mm_cvtsi32_si128(shift as i32);
+        let mut i = order;
+        while i + 8 <= x.len() {
+            let mut l = _mm256_setzero_si256();
+            let mut h = _mm256_setzero_si256();
+            for (t, &c) in taps.iter().enumerate() {
+                let at = i - 1 - 2 * t;
+                let x = _mm256_loadu_si256(low.add(at) as *const __m256i);
+                l = _mm256_add_epi32(l, _mm256_madd_epi16(x, c));
+                let x = _mm256_loadu_si256(high.add(at) as *const __m256i);
+                h = _mm256_add_epi32(h, _mm256_madd_epi16(x, c));
             }
-            i += 4;
-            continue;
+            let p = if SHORT {
+                _mm256_add_epi32(_mm256_sll_epi32(h, rest), _mm256_sra_epi32(l, shift))
+            } else {
+                let l = _mm256_srai_epi32::<{ SPLIT_BITS as i32 }>(l);
+                _mm256_sra_epi32(_mm256_add_epi32(h, l), rest)
+            };
+            let x = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
+            _mm256_storeu_si256(out.add(i - order) as *mut __m256i, _mm256_sub_epi32(x, p));
+            i += 8;
         }
-        let predi = _mm256_cvtpd_epi32(pred); // exact: integral and inside i32
-        let s = _mm_loadu_si128(p.add(i) as *const __m128i);
-        _mm_storeu_si128(out.add(i - order) as *mut __m128i, _mm_sub_epi32(s, predi));
-        i += 4;
+        i
     }
-    for j in i..n {
-        let mut sum: i64 = 0;
-        for (k, &c) in qlp[..order].iter().enumerate() {
-            sum += c as i64 * *p.add(j - 1 - k) as i64;
-        }
-        *out.add(j - order) = (*p.add(j)).wrapping_sub((sum >> shift) as i32);
+
+    let n = samples.len();
+    let low = |s: i32| s & ((1 << SPLIT_BITS) - 1);
+    let high = |s: i32| s >> SPLIT_BITS;
+    let (lows, highs) = room(pairs, 2 * n).split_at_mut(n);
+    pair_up(samples, low, lows);
+    pair_up(samples, high, highs);
+    let taps = tap_pairs(&qlp[..order]);
+    let mut res: Vec<i32> = Vec::with_capacity(n - order);
+    let out = res.as_mut_ptr();
+    let x = (lows.as_ptr().cast(), highs.as_ptr().cast());
+    let bits = shift as u32;
+    macro_rules! run {
+        ($($t:literal)+) => {
+            match (order.div_ceil(2), bits < SPLIT_BITS) {
+                $(
+                    ($t, false) => run::<$t, false>(samples, x, &taps, bits, order, out),
+                    ($t, true) => run::<$t, true>(samples, x, &taps, bits, order, out),
+                )+
+                _ => unreachable!("order is at most LPC_MAX_ORDER"),
+            }
+        };
     }
-    // SAFETY: slots 0..n - order were each written above.
-    res.set_len(n - order);
+    let done = run!(1 2 3 4 5 6);
+    // SAFETY: `order..done` were written just now.
+    res.set_len(done - order);
+    for i in done..n {
+        let sum: i64 = (0..order)
+            .map(|j| qlp[j] as i64 * samples[i - 1 - j] as i64)
+            .sum();
+        res.push(samples[i].wrapping_sub((sum >> shift) as i32));
+    }
     res
 }
 
@@ -2365,17 +2888,22 @@ fn realize_best_window(
 }
 
 /// The cheap half of an LPC candidate: autocorrelation + Levinson + order
-/// selection from residual energy. No residual computed yet.
+/// selection from residual energy. No residual computed yet. `flat`: what this
+/// block's windows share, when there will be more than one.
 fn lpc_estimate(
     samples: &[i32],
     bps: u32,
     max_order: usize,
     win: Window,
+    flat: Option<&mut Option<FlatMiddle>>,
     stats: &mut EncodeStats,
     scratch: &mut EncodeScratch,
 ) -> Option<LpcEstimate> {
     let n = samples.len();
-    let peak = autocorrelation(samples, max_order, win, &mut *scratch);
+    let peak = match flat {
+        Some(flat) => autocorrelation_shared(samples, max_order, win, &mut *scratch, flat),
+        None => autocorrelation(samples, max_order, win, &mut *scratch),
+    };
     let autoc = &scratch.autoc;
     if autoc[0] <= 0.0 {
         return None;
@@ -2429,7 +2957,7 @@ fn realize_lpc(
         stats.lpc_quantize_failed += 1;
         return None;
     };
-    let res = lpc_residual(samples, &qlp, shift, order, est.peak);
+    let res = lpc_residual(samples, &qlp, shift, order, est.peak, &mut scratch.words);
     let plan = plan_partitions(&res, n, order, scratch);
     // hdr(8) + warm-up + precision(4) + shift(5) + coeffs + residual hdr(6) + body.
     let bits =
@@ -2762,6 +3290,7 @@ enum SubframeKind {
 struct ArmEstimate {
     constant: Option<i32>,
     ests: Vec<Option<LpcEstimate>>,
+    flat: Option<FlatMiddle>,
     est_bits: u64,
 }
 
@@ -2833,6 +3362,7 @@ fn estimate_arm(
         return ArmEstimate {
             constant: Some(samples[0]),
             ests: Vec::new(),
+            flat: None,
             est_bits: 8 + arm.wasted as u64 + bps as u64,
         };
     }
@@ -2840,6 +3370,7 @@ fn estimate_arm(
     // Phase 1 estimates only the FIRST window — arm/mode ranking correlates
     // strongly across windows, so the second window's estimate is deferred to
     // realization (realize_arm), skipping two autocorrelations per pruned arm.
+    let mut flat = None;
     let ests: Vec<Option<LpcEstimate>> = if max_order >= 1 {
         debug_assert_eq!(wins.n, n, "window cache not sized for this block");
         // Sized for every window: realize_arm appends the remaining windows'
@@ -2851,6 +3382,7 @@ fn estimate_arm(
             bps,
             max_order,
             wins.get(0),
+            (wins.count() > 1).then_some(&mut flat),
             stats,
             scratch,
         ));
@@ -2880,6 +3412,7 @@ fn estimate_arm(
     ArmEstimate {
         constant: None,
         ests,
+        flat,
         est_bits: est_bits + arm.wasted as u64,
     }
 }
@@ -2914,6 +3447,7 @@ fn realize_arm(
     // the window-0 estimate and its coefficients are not re-cloned here.
     let max_order = max_lpc_order.min(n / 2);
     let mut all_ests: Vec<Option<LpcEstimate>> = est.ests;
+    let mut flat = est.flat;
     if max_order >= 1 {
         for k in all_ests.len()..wins.count() {
             all_ests.push(lpc_estimate(
@@ -2921,6 +3455,7 @@ fn realize_arm(
                 bps,
                 max_order,
                 wins.get(k),
+                Some(&mut flat),
                 stats,
                 &mut *scratch,
             ));
@@ -4130,6 +4665,62 @@ mod tests {
 
     /// The paired-lag scalar kernel equals the per-lag definition for every
     /// lag count (odd counts take the single-lag tail) and short blocks.
+    /// The windows of a block through the shared middle against each on its own.
+    #[test]
+    fn shared_autocorrelation_matches_separate() {
+        let mut x = 77u64;
+        for n in [BLOCK_SIZE, 4608, 1153, 192, 40, 27, 16, 3] {
+            for bits in [1u32, 15, 24] {
+                let s: Vec<i32> = (0..n)
+                    .map(|_| {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(11);
+                        (x >> 32) as i32 >> (31 - bits)
+                    })
+                    .collect();
+                let mut cache = WindowCache::default();
+                cache.ensure(n, BLOCK_SIZE);
+                for order in [1usize, 4, 8, 12] {
+                    let order = order.min(n - 1);
+                    let (mut a, mut b) = (EncodeScratch::default(), EncodeScratch::default());
+                    let mut flat = None;
+                    for k in 0..2 {
+                        let want = autocorrelation(&s, order, cache.get(k), &mut a);
+                        let got =
+                            autocorrelation_shared(&s, order, cache.get(k), &mut b, &mut flat);
+                        assert_eq!(got, want, "n={n} bits={bits} order={order} window {k}");
+                        assert_eq!(
+                            b.autoc, a.autoc,
+                            "n={n} bits={bits} order={order} window {k}"
+                        );
+                        let mut c = EncodeScratch::default();
+                        let mut flat = None;
+                        autocorrelation_shared_body(&s, order, cache.get(k), &mut c, &mut flat);
+                        assert_eq!(c.autoc, a.autoc, "body n={n} order={order} window {k}");
+                    }
+                }
+            }
+        }
+        // The scalar edges against their definition.
+        let x: Vec<u64> = (0..60i64)
+            .map(|i| (i * i * 37 % 1001 - 500) as u64)
+            .collect();
+        for len in [0usize, 1, 5, 48] {
+            let (mut a, mut b) = ([3i64; 13], [3i64; 13]);
+            edge_lags_scalar::<true>(&x, len, &mut a);
+            edge_lags_scalar::<false>(&x, len, &mut b);
+            for lag in 0..13 {
+                let at = |i: usize| x[i] as i64;
+                let after: i64 = (0..len).map(|i| at(i) * at(i + lag)).sum();
+                let before: i64 = (60 - len..60).map(|i| at(i) * at(i - lag)).sum();
+                assert_eq!((a[lag], b[lag]), (3 + after, 3 + before));
+            }
+            let (mut c, mut d) = ([3i64; 13], [3i64; 13]);
+            edge_lags::<true>(&x, len, &mut c);
+            edge_lags::<false>(&x, len, &mut d);
+            assert_eq!((a, b), (c, d), "len={len}");
+        }
+    }
+
     #[test]
     fn autocorr_int_scalar_matches_definition() {
         let mut x = 7u64;
@@ -4445,12 +5036,72 @@ mod tests {
         assert!(stats.sub_wasted_bits > 0, "wasted-bits counter never fired");
     }
 
+    /// The vector planner against the generic one, plan for plan.
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    #[test]
+    fn plan_rows16_matches_generic() {
+        if !std::arch::is_x86_feature_detected!("avx2")
+            || !std::arch::is_x86_feature_detected!("popcnt")
+        {
+            return;
+        }
+        let mut x = 5u64;
+        for (bs, p) in [
+            (4096, 8),
+            (4096, 0),
+            (4608, 12),
+            (1152, 1),
+            (17, 2),
+            (192, 4),
+            (65520, 3),
+        ] {
+            for bits in 0..=16u32 {
+                if bits + (usize::BITS - usize::leading_zeros(bs)) > 31 {
+                    continue;
+                }
+                for shape in 0..3u32 {
+                    let mut res: Vec<i32> = (0..bs - p)
+                        .map(|i| {
+                            x = x.wrapping_mul(6364136223846793005).wrapping_add(7);
+                            // Level, ramped and bursty loudness.
+                            let loud = match shape {
+                                0 => bits,
+                                1 => bits * (i / 300 % 4) as u32 / 3,
+                                _ => bits >> (4 * u32::from(i / 64 % 5 != 0)),
+                            };
+                            zigzag_inv((x >> 32) as u32 & ((1u64 << loud) - 1) as u32)
+                        })
+                        .collect();
+                    // The top bit is in use.
+                    res[(bs - p) / 2] = zigzag_inv(((1u64 << bits) - 1) as u32);
+                    let mut scratch = EncodeScratch::default();
+                    let want = plan_partitions_body(&res, bs, p, &mut scratch);
+                    assert_eq!(rice_stride(&res), bits as usize + 1);
+                    let sums = &mut scratch.words;
+                    let got = unsafe { plan_rows16_avx2(&res, bs, p, bits as usize, sums) };
+                    let at = format!("bs={bs} p={p} bits={bits} shape={shape}");
+                    assert_eq!(got.bits, want.bits, "{at}");
+                    assert_eq!(got.method, want.method, "{at}");
+                    assert_eq!(got.partition_order, want.partition_order, "{at}");
+                    assert_eq!(got.ks, want.ks, "{at}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    fn zigzag_inv(u: u32) -> i32 {
+        ((u >> 1) as i32) ^ -((u & 1) as i32)
+    }
+
     /// The AVX2 shifted-sum kernel is integer math — it must match the scalar
     /// twin EXACTLY on every length (including the empty/short tails).
     #[test]
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     fn rice_sums_avx2_matches_scalar() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !std::arch::is_x86_feature_detected!("avx2")
+            || !std::arch::is_x86_feature_detected!("popcnt")
+        {
             return;
         }
         let mut x = 11u64;
@@ -4463,31 +5114,37 @@ mod tests {
                 .collect();
             let mut scalar = [0u64; RICE_KMAX + 1];
             rice_sums_scalar_into(&res, &mut scalar);
-            assert_eq!(scalar, unsafe { rice_sums_avx2(&res) }, "n={n}");
+            let mut fast = [0u64; RICE_KMAX + 1];
+            unsafe { rice_sums_planes_wide(&res, &mut fast) };
+            assert_eq!(scalar, fast, "n={n}");
         }
-        // The u32-lane kernel: values just under 2^16, up to 65535 of them
-        // (the largest sum its guard admits), every row width up to 16.
-        for n in [0usize, 1, 7, 32, 4096, 65535] {
-            let res: Vec<i32> = (0..n)
-                .map(|i| {
-                    x = x.wrapping_mul(6364136223846793005).wrapping_add(7);
-                    let u = if i % 3 == 0 {
-                        0xffff
-                    } else {
-                        ((x >> 40) as u32) & 0xffff
-                    };
-                    // un-zigzag so zigzag(v) == u
-                    ((u >> 1) as i32) ^ -((u & 1) as i32)
-                })
-                .collect();
-            for width in 1..=16usize {
-                let mut scalar = vec![0u64; width];
+        // The bit-count kernel: every row width, values up to its top bit.
+        for n in [0usize, 1, 7, 31, 32, 33, 4096, 65535] {
+            for bits in 0..RICE_KMAX as u32 {
+                let res: Vec<i32> = (0..n)
+                    .map(|i| {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(7);
+                        let top = ((1u64 << bits) - 1) as u32;
+                        let u = if i % 3 == 0 {
+                            top
+                        } else {
+                            (x >> 40) as u32 & top
+                        };
+                        // un-zigzag so zigzag(v) == u
+                        ((u >> 1) as i32) ^ -((u & 1) as i32)
+                    })
+                    .collect();
                 let mut full = [0u64; RICE_KMAX + 1];
                 rice_sums_scalar_into(&res, &mut full);
-                scalar.copy_from_slice(&full[..width]);
+                let width = bits as usize + 1;
                 let mut fast = vec![0u64; width];
-                unsafe { rice_sums_avx2_u32(&res, &mut fast) };
-                assert_eq!(scalar, fast, "u32 n={n} width={width}");
+                unsafe { rice_sums_planes_wide(&res, &mut fast) };
+                assert_eq!(&full[..width], &fast[..], "wide n={n} bits={bits}");
+                if bits <= 16 {
+                    fast.fill(0);
+                    unsafe { rice_sums_planes(&res, bits as usize, &mut fast) };
+                    assert_eq!(&full[..width], &fast[..], "n={n} bits={bits}");
+                }
             }
         }
     }
@@ -4535,92 +5192,62 @@ mod tests {
     #[test]
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     fn lpc_residual_avx2_matches_scalar() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma"))
-        {
+        if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
         let mut x = 23u64;
-        let mut i32_checked = 0usize;
-        let samples: Vec<i32> = (0..5000)
-            .map(|i| {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(13);
-                ((i as f64 * 0.07).sin() * 3_000_000.0) as i32 + ((x >> 40) & 0xFFF) as i32
-            })
-            .collect();
-        for order in [1usize, 2, 4, 8, 12] {
-            let qlp: Vec<i32> = (0..order)
-                .map(|j| ((x >> (j * 3)) & 0xFFF) as i32 - 2048)
-                .collect();
-            for shift in [11i32, 14] {
-                let peak = samples.iter().fold(0, |a: u32, &s| a | s.unsigned_abs());
-                let a = lpc_residual_scalar(&samples, &qlp, shift, order, peak);
-                let b = unsafe { lpc_residual_avx2::<false>(&samples, &qlp, shift, order) };
-                let c = unsafe { lpc_residual_avx2::<true>(&samples, &qlp, shift, order) };
-                assert_eq!(a, c, "checked order={order} shift={shift}");
-                let sum_abs: u64 = qlp.iter().map(|&c| c.unsigned_abs() as u64).sum();
-                if sum_abs << (32 - peak.leading_zeros()) < 1u64 << 31 {
-                    let d = unsafe { lpc_residual_avx2_i32(&samples, &qlp, shift, order) };
-                    assert_eq!(a, d, "i32 order={order} shift={shift}");
-                    i32_checked += 1;
+        let mut rnd = move |m: i64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(13);
+            ((x >> 20) as i64 % (2 * m + 1)) - m
+        };
+        let mut pairs = Vec::new();
+        let (mut whole, mut split, mut outside) = (0u32, 0u32, 0u32);
+        for order in 1..=LPC_MAX_ORDER {
+            // Up to a 24-bit side channel, its extremes included.
+            for bits in [1u32, 8, 15, 16, 17, 24, 25] {
+                let top = (1i64 << bits) - 1;
+                for cmax in [40i64, 900, 16383] {
+                    let n = 100 + order;
+                    let s: Vec<i32> = (0..n)
+                        .map(|i| match i % 9 {
+                            3 => top as i32,
+                            4 => -top as i32,
+                            _ => rnd(top) as i32,
+                        })
+                        .collect();
+                    let q: Vec<i32> = (0..order)
+                        .map(|j| if j % 4 == 1 { -cmax } else { rnd(cmax) } as i32)
+                        .collect();
+                    let peak = s.iter().fold(0, |a: u32, &v| a | v.unsigned_abs());
+                    let sum_abs: u64 = q.iter().map(|&c| c.unsigned_abs() as u64).sum();
+                    for shift in [0i32, 1, 9, 11, 12, 13, 15] {
+                        // Wrapping, as the decoder adds it back.
+                        let want: Vec<i32> = (order..n)
+                            .map(|i| {
+                                let sum: i64 =
+                                    (0..order).map(|j| q[j] as i64 * s[i - 1 - j] as i64).sum();
+                                outside += u32::from(i32::try_from(sum >> shift).is_err());
+                                s[i].wrapping_sub((sum >> shift) as i32)
+                            })
+                            .collect();
+                        let at = format!("order={order} bits={bits} cmax={cmax} shift={shift}");
+                        let got = unsafe { lpc_residual_split(&s, &q, shift, order, &mut pairs) };
+                        assert_eq!(got, want, "split {at}");
+                        split += 1;
+                        if bits <= 15 && sum_abs << bits < 1 << 31 {
+                            let got =
+                                unsafe { lpc_residual_pairs(&s, &q, shift, order, &mut pairs) };
+                            assert_eq!(got, want, "whole {at}");
+                            whole += 1;
+                        }
+                        let got = lpc_residual(&s, &q, shift, order, peak, &mut pairs);
+                        assert_eq!(got, want, "dispatch {at}");
+                    }
                 }
-                assert_eq!(a, b, "order={order} shift={shift}");
             }
         }
-        // Predictions OUTSIDE i32: full-scale 25-bit samples (a 24-bit side
-        // channel) against large 15-bit coefficients and a small shift, so
-        // some vectors overflow i32 and take the per-vector scalar fallback
-        // (the scalar form wraps; the conversion would saturate).
-        let wide: Vec<i32> = (0..3000)
-            .map(|i| {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(13);
-                let v = ((i as f64 * 0.013).sin() * 16_000_000.0) as i32;
-                if (x >> 33) & 7 == 0 {
-                    -v
-                } else {
-                    v
-                }
-            })
-            .collect();
-        // The i32-lane kernel on 16-bit-scale content, where its bound holds.
-        let small: Vec<i32> = samples.iter().map(|&v| v >> 7).collect();
-        let speak = small.iter().fold(0, |a: u32, &v| a | v.unsigned_abs());
-        for order in [1usize, 2, 3, 4, 7, 8, 12] {
-            let qlp: Vec<i32> = (0..order)
-                .map(|j| ((x >> (j * 3)) & 0x3FF) as i32 - 512)
-                .collect();
-            for shift in [0i32, 9, 12] {
-                let sum_abs: u64 = qlp.iter().map(|&c| c.unsigned_abs() as u64).sum();
-                assert!(
-                    sum_abs << (32 - speak.leading_zeros()) < 1u64 << 31,
-                    "test setup"
-                );
-                let a = lpc_residual_scalar(&small, &qlp, shift, order, speak);
-                let d = unsafe { lpc_residual_avx2_i32(&small, &qlp, shift, order) };
-                assert_eq!(a, d, "i32 order={order} shift={shift}");
-                i32_checked += 1;
-            }
-        }
-        assert!(i32_checked > 0);
-        let mut overflowed = false;
-        for order in [2usize, 7, 12] {
-            let qlp: Vec<i32> = (0..order)
-                .map(|j| if j % 2 == 0 { 16383 } else { -9000 })
-                .collect();
-            for shift in [0i32, 3, 9] {
-                let peak = wide.iter().fold(0, |a: u32, &s| a | s.unsigned_abs());
-                let a = lpc_residual_scalar(&wide, &qlp, shift, order, peak);
-                let b = unsafe { lpc_residual_avx2::<true>(&wide, &qlp, shift, order) };
-                assert_eq!(a, b, "wide order={order} shift={shift}");
-                overflowed |= (order..wide.len()).any(|i| {
-                    let s: i64 = (0..order)
-                        .map(|k| qlp[k] as i64 * wide[i - 1 - k] as i64)
-                        .sum();
-                    (s >> shift) != ((s >> shift) as i32) as i64
-                });
-            }
-        }
-        assert!(overflowed, "test setup: no prediction left i32");
+        assert!(whole > 300 && split > 1000, "{whole} {split}");
+        assert!(outside > 0, "no prediction left i32");
     }
 
     /// The warm-started search equals the ascending scan on real shifted

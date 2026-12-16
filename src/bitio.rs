@@ -17,6 +17,17 @@ pub struct BitWriter {
 }
 
 impl BitWriter {
+    /// Values the vector Rice writer makes room for at a time.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    const RICE_CHUNK: usize = 256;
+
+    /// Capacity a frame's writer should have beyond the frame, so that the room
+    /// [`Self::write_rice_run`] asks for ahead never makes it grow.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    pub const SLACK: usize = 7 * Self::RICE_CHUNK + 8;
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    pub const SLACK: usize = 0;
+
     #[cfg(test)]
     pub fn new() -> Self {
         Self::with_capacity(0)
@@ -68,6 +79,13 @@ impl BitWriter {
     pub fn write_rice_run(&mut self, res: &[i32], k: u32) {
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("bmi2") {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: the CPU supports the features the twin was compiled for.
+                for res in res.chunks(Self::RICE_CHUNK) {
+                    unsafe { self.write_rice_run_avx2(res, k) };
+                }
+                return;
+            }
             // SAFETY: the CPU supports the feature the twin was compiled for.
             return unsafe { self.write_rice_run_bmi2(res, k) };
         }
@@ -81,6 +99,106 @@ impl BitWriter {
     #[target_feature(enable = "bmi1,bmi2")]
     unsafe fn write_rice_run_bmi2(&mut self, res: &[i32], k: u32) {
         self.write_rice_run_body(res, k)
+    }
+
+    /// [`BitWriter::write_rice_run`], eight values at a time: their codewords and
+    /// lengths are computed side by side, neighbours are joined inside the vector
+    /// into words of two and then four codewords, and each word is written with
+    /// one store. A step whose words come out too long goes the scalar way.
+    ///
+    /// # Safety
+    /// AVX2 and BMI2 must be available.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    unsafe fn write_rice_run_avx2(&mut self, res: &[i32], k: u32) {
+        use core::arch::x86_64::*;
+        debug_assert!(k <= 30 && self.nbits < 8);
+        /// Longest word that fits the accumulator with up to 7 bits pending.
+        const MAX_WORD: u64 = 56;
+        let mask = _mm256_set1_epi32(((1u32 << k) - 1) as i32);
+        let stop = _mm256_set1_epi32(1 << k);
+        let fixed = _mm256_set1_epi32(k as i32 + 1);
+        let long = _mm256_set1_epi32(!63);
+        let shift = _mm_cvtsi32_si128(k as i32);
+        let low = _mm256_set1_epi64x(0xffff_ffff);
+        let mut steps = res.chunks_exact(8);
+        // A step writes at most eight words' worth of 56 bits, and every store
+        // is eight bytes wide: room for all of them at once.
+        self.buf.reserve(res.len() * 7 + 8);
+        let (mut acc, mut nbits) = (self.acc, u64::from(self.nbits));
+        let mut at = self.buf.as_mut_ptr().add(self.buf.len());
+        macro_rules! put {
+            ($word:expr, $len:expr) => {{
+                let len: u64 = $len;
+                acc = (acc << len) | $word;
+                nbits += len;
+                // SAFETY: inside the reservation, see there.
+                (at as *mut [u8; 8]).write((acc << (64 - nbits)).to_be_bytes());
+                at = at.add((nbits >> 3) as usize);
+                nbits &= 7;
+            }};
+        }
+        for step in &mut steps {
+            let v = _mm256_loadu_si256(step.as_ptr() as *const __m256i);
+            let u = _mm256_xor_si256(_mm256_add_epi32(v, v), _mm256_srai_epi32::<31>(v));
+            let q = _mm256_srl_epi32(u, shift);
+            if _mm256_testz_si256(q, long) != 0 {
+                let code = _mm256_or_si256(_mm256_and_si256(u, mask), stop);
+                let len = _mm256_add_epi32(q, fixed);
+                // Two codewords to a 64-bit lane, the earlier one above.
+                let len2 = _mm256_srli_epi64::<32>(len);
+                let pair = _mm256_or_si256(
+                    _mm256_sllv_epi64(_mm256_and_si256(code, low), len2),
+                    _mm256_srli_epi64::<32>(code),
+                );
+                let pair_len = _mm256_and_si256(_mm256_add_epi32(len, len2), low);
+                // Two such lanes to the lower one.
+                let len4 = _mm256_unpackhi_epi64(pair_len, pair_len);
+                let quad = _mm256_or_si256(
+                    _mm256_sllv_epi64(pair, len4),
+                    _mm256_unpackhi_epi64(pair, pair),
+                );
+                let quad_len = _mm256_add_epi64(pair_len, len4);
+                let first = |v| _mm_cvtsi128_si64(_mm256_castsi256_si128(v)) as u64;
+                let second = |v| _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(v)) as u64;
+                let (a, b) = (first(quad_len), second(quad_len));
+                if a <= MAX_WORD && b <= MAX_WORD {
+                    put!(first(quad), a);
+                    put!(second(quad), b);
+                    continue;
+                }
+                let pairs = [
+                    first(pair),
+                    _mm_extract_epi64::<1>(_mm256_castsi256_si128(pair)) as u64,
+                    second(pair),
+                    _mm_extract_epi64::<1>(_mm256_extracti128_si256::<1>(pair)) as u64,
+                ];
+                let lens = [
+                    first(pair_len),
+                    _mm_extract_epi64::<1>(_mm256_castsi256_si128(pair_len)) as u64,
+                    second(pair_len),
+                    _mm_extract_epi64::<1>(_mm256_extracti128_si256::<1>(pair_len)) as u64,
+                ];
+                if lens.iter().all(|&l| l <= MAX_WORD) {
+                    for (w, l) in pairs.into_iter().zip(lens) {
+                        put!(w, l);
+                    }
+                    continue;
+                }
+            }
+            // SAFETY: `at` is within the buffer's capacity and everything below
+            // it has been written.
+            self.buf.set_len(at.offset_from(self.buf.as_ptr()) as usize);
+            (self.acc, self.nbits) = (acc, nbits as u32);
+            self.write_rice_run_body(step, k);
+            (acc, nbits) = (self.acc, u64::from(self.nbits));
+            self.buf.reserve(res.len() * 7 + 8);
+            at = self.buf.as_mut_ptr().add(self.buf.len());
+        }
+        // SAFETY: as above.
+        self.buf.set_len(at.offset_from(self.buf.as_ptr()) as usize);
+        (self.acc, self.nbits) = (acc, nbits as u32);
+        self.write_rice_run_body(steps.remainder(), k);
     }
 
     #[inline(always)]
@@ -269,6 +387,33 @@ impl<'a> BitReader<'a> {
         Some(((v << shift) as i32) >> shift)
     }
 
+    /// Fill `out` with `n`-bit two's-complement values (n in 1..=32): as
+    /// [`Self::read_signed`] for each, but their places in the stream are known
+    /// beforehand, so each is loaded from its own and none waits for the last.
+    pub fn read_signed_run(&mut self, n: u32, out: &mut [i32]) -> Option<()> {
+        debug_assert!((1..=32).contains(&n));
+        let start = 8 * self.pos - self.nbits as usize;
+        // Values with a whole word from their first byte on.
+        let words = self.data.len().saturating_sub(7);
+        let near = (8 * words).saturating_sub(start).div_ceil(n as usize);
+        let (fast, rest) = out.split_at_mut(near.min(out.len()));
+        let mut bit = start;
+        for slot in fast.iter_mut() {
+            let w = self.data.get(bit / 8..)?.first_chunk::<8>()?;
+            let w = u64::from_be_bytes(*w) << (bit % 8);
+            *slot = (w as i64 >> (64 - n)) as i32;
+            bit += n as usize;
+        }
+        // Back to the window, from the byte that holds the next bit.
+        self.pos = bit / 8;
+        (self.bitbuf, self.nbits) = (0, 0);
+        self.read_bits((bit % 8) as u32)?;
+        for slot in rest {
+            *slot = self.read_signed(n)?;
+        }
+        Some(())
+    }
+
     /// Read an `n`-bit two's-complement signed value for `n` up to 64 (a
     /// 32-bit stream's side channel is 33 bits wide).
     pub fn read_signed_wide(&mut self, n: u32) -> Option<i64> {
@@ -348,25 +493,29 @@ impl<'a> BitReader<'a> {
     /// to signed residuals — exactly `read_rice` + un-zigzag per slot, but
     /// with the window held in registers for the whole run. `None` = the
     /// stream ended mid-run (`out` is then partly written).
+    ///
+    /// `cpu` is [`RiceCpu::detect`]'s answer, asked for once per residual and not
+    /// per run, of which a block can have hundreds.
     #[inline]
-    pub fn read_rice_signed_run(&mut self, k: u32, out: &mut [i32]) -> Option<()> {
+    pub fn read_rice_signed_run(&mut self, k: u32, out: &mut [i32], cpu: RiceCpu) -> Option<()> {
         debug_assert!(k <= 30);
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("bmi2")
-            && std::arch::is_x86_feature_detected!("lzcnt")
-        {
-            // SAFETY: the CPU supports the features the twin was compiled for.
-            return unsafe { self.rice_run_bmi2(k, out) };
+        if cpu.0 {
+            // SAFETY: `RiceCpu` is only true where `detect` found the features
+            // the twin was compiled for.
+            return unsafe { self.rice_run_avx2(k, out) };
         }
+        debug_assert!(!cpu.0, "only true where there is a twin");
         self.rice_run(k, out)
     }
 
-    /// [`BitReader::read_rice_signed_run`] compiled for BMI2 + LZCNT: a
+    /// [`BitReader::read_rice_signed_run`] compiled for AVX2, BMI2 and LZCNT: a
     /// one-instruction `leading_zeros` and flag-free variable shifts, which
-    /// is the whole per-code dependency chain. Same body, same output.
+    /// is the whole per-code dependency chain, and the sign step eight at a
+    /// time. Same body, same output.
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    #[target_feature(enable = "bmi1,bmi2,lzcnt")]
-    unsafe fn rice_run_bmi2(&mut self, k: u32, out: &mut [i32]) -> Option<()> {
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    unsafe fn rice_run_avx2(&mut self, k: u32, out: &mut [i32]) -> Option<()> {
         self.rice_run(k, out)
     }
 
@@ -389,6 +538,13 @@ impl<'a> BitReader<'a> {
     /// The register-resident inner loop. Decodes codes while each one fits
     /// the window and an 8-byte refill is in bounds; returns how many slots
     /// of `out` it filled (the rest are left to the general path).
+    ///
+    /// It goes a fixed number of codes per refill, as many as a full window
+    /// nearly always holds at this `k`, so that the branches are predictable:
+    /// refilling whenever a code does not fit takes fewer instructions, and up
+    /// to 6% more time, because where that happens is not. The bits below the
+    /// valid ones are the stream's own next bits or zeros, so a `lead` that runs
+    /// into them only makes the code look as long as it is, or longer.
     #[inline(always)]
     fn rice_run_fast(&mut self, k: u32, out: &mut [i32]) -> usize {
         let data = self.data;
@@ -396,47 +552,75 @@ impl<'a> BitReader<'a> {
         // Two loop constants, not four: the masked form spilled its
         // constants and reloaded three from the stack on every code.
         let (kp1, top) = (k + 1, 63 - k);
-        // For small k (16-bit material), refill only when a code with a
-        // quotient of up to 4 might not fit; a longer one (rare: the
-        // parameter is chosen so most quotients are 0..2) breaks to the
-        // general path, which refills. Refilling earlier, below k + 13 as
-        // before, spent a refill on codes that fit anyway: k + 5 counts 0.7%
-        // fewer decode instructions and times no slower. Larger k keeps 32.
-        let refill_below = if k <= 12 { k + 5 } else { 32 };
+        let batch = (56 / (k as usize + 4)).max(1);
         let mut i = 0;
         while i < out.len() {
-            if n < refill_below {
-                // Splice the next big-endian word under the valid bits. The
-                // bits it ORs in below the window are the stream's own next
-                // bits, so a later refill ORs identical values (idempotent).
-                let Some(w) = data.get(pos..pos + 8) else {
+            let Some(w) = data.get(pos..).and_then(|d| d.first_chunk::<8>()) else {
+                break;
+            };
+            // Splice the next big-endian word under the valid bits. The bits
+            // it ORs in below the window are the stream's own next bits, so a
+            // later refill ORs identical values (idempotent).
+            buf |= u64::from_be_bytes(*w) >> n;
+            // Whole bytes up to 56..=63 valid bits.
+            pos += ((63 - n) >> 3) as usize;
+            n |= 56;
+            let before = i;
+            let mut codes = batch.min(out.len() - i);
+            while codes > 0 {
+                let lead = buf.leading_zeros();
+                let len = lead + kp1;
+                let Some(rest) = n.checked_sub(len) else {
                     break;
                 };
-                buf |= u64::from_be_bytes(w.try_into().unwrap()) >> n;
-                let take = (63 - n) >> 3;
-                pos += take as usize;
-                n += take << 3;
+                n = rest;
+                // Bring the terminating 1 to bit 63: the top k+1 bits are then
+                // `2^k | low`, and `lead << k` makes it the value plus 2^k,
+                // which `unfold` takes off.
+                let t = ((buf << lead) >> top) as u32;
+                buf <<= len; // len was at most n, at most 63
+                             // SAFETY: `codes + i <= out.len()` at the top of the loop, and
+                             // each trip moves one from the one to the other.
+                unsafe { *out.get_unchecked_mut(i) = t.wrapping_add(lead << k) as i32 };
+                i += 1;
+                codes -= 1;
             }
-            let lead = buf.leading_zeros();
-            let len = lead + kp1;
-            if len > n {
-                break; // long quotient (or a zero window): general path
+            if i == before {
+                break; // does not fit a full window: general path
             }
-            // Bring the terminating 1 to bit 63: the top k+1 bits are then
-            // `t = 2^k | low`, so the value `(lead << k) | low` is
-            // `t + ((lead - 1) << k)` -- no mask (wrapping covers lead 0).
-            let t = ((buf << lead) >> top) as u32;
-            buf <<= len; // len <= n <= 63
-            n -= len;
-            let u = t.wrapping_add(lead.wrapping_sub(1) << k);
-            // Un-zigzag: the low bit, smeared, flips the halved value.
-            out[i] = (((u << 31) as i32) >> 31) ^ (u >> 1) as i32;
-            i += 1;
         }
         self.pos = pos;
         self.bitbuf = buf;
         self.nbits = n;
+        unfold(&mut out[..i], k);
         i
+    }
+}
+
+/// Whether the CPU has what the fast Rice loop is compiled for.
+#[derive(Clone, Copy)]
+pub struct RiceCpu(bool);
+
+impl RiceCpu {
+    pub fn detect() -> Self {
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        return RiceCpu(
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("bmi2")
+                && std::arch::is_x86_feature_detected!("lzcnt"),
+        );
+        #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+        RiceCpu(false)
+    }
+}
+
+/// Turn the `value + 2^k` that the fast loop stores into signed residuals.
+/// Apart from it because here it is one vector operation for several codes.
+#[inline(always)]
+fn unfold(out: &mut [i32], k: u32) {
+    for v in out {
+        let u = (*v as u32).wrapping_sub(1 << k);
+        *v = (u >> 1) as i32 ^ -((u & 1) as i32);
     }
 }
 
@@ -555,6 +739,38 @@ mod tests {
     }
 
     #[test]
+    fn signed_run_matches_single_reads() {
+        let mut x = 99u64;
+        let data: Vec<u8> = (0..700)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(3);
+                (x >> 50) as u8
+            })
+            .collect();
+        for n in 1..=32u32 {
+            for lead in [0u32, 1, 7, 8, 13, 32] {
+                // Up to the last whole value, and past it.
+                let fit = (8 * data.len() as u32 - lead) / n;
+                for len in [0, 1, 5, 100.min(fit), fit - 1, fit, fit + 1] {
+                    let (mut a, mut b) = (BitReader::new(&data), BitReader::new(&data));
+                    assert_eq!(a.read_bits(lead), b.read_bits(lead));
+                    let want: Option<Vec<i32>> = (0..len).map(|_| a.read_signed(n)).collect();
+                    let mut got = vec![0; len as usize];
+                    let ok = b.read_signed_run(n, &mut got);
+                    assert_eq!(ok.map(|()| got), want, "n={n} lead={lead} len={len}");
+                    if want.is_some() {
+                        assert_eq!(
+                            a.read_bits(3),
+                            b.read_bits(3),
+                            "n={n} lead={lead} len={len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reader_none_past_end() {
         let bytes = [0xFFu8];
         let mut br = BitReader::new(&bytes);
@@ -619,7 +835,7 @@ mod tests {
                     b.read_bits(lead_bits);
                     let want_v = rice_oracle(&mut a, k, want);
                     let mut got = alloc::vec![0i32; want];
-                    let got_r = b.read_rice_signed_run(k, &mut got);
+                    let got_r = b.read_rice_signed_run(k, &mut got, RiceCpu::detect());
                     assert_eq!(
                         got_r.is_some(),
                         want_v.is_some(),
