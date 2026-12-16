@@ -68,6 +68,10 @@ impl BitWriter {
     pub fn write_rice_run(&mut self, res: &[i32], k: u32) {
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("bmi2") {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: the CPU supports the features the twin was compiled for.
+                return unsafe { self.write_rice_run_avx2(res, k) };
+            }
             // SAFETY: the CPU supports the feature the twin was compiled for.
             return unsafe { self.write_rice_run_bmi2(res, k) };
         }
@@ -81,6 +85,88 @@ impl BitWriter {
     #[target_feature(enable = "bmi1,bmi2")]
     unsafe fn write_rice_run_bmi2(&mut self, res: &[i32], k: u32) {
         self.write_rice_run_body(res, k)
+    }
+
+    /// [`BitWriter::write_rice_run`], eight values at a time: their codewords and
+    /// lengths are computed side by side, neighbours are joined inside the vector
+    /// into words of two and then four codewords, and each word is written with
+    /// one store. A step whose words come out too long goes the scalar way.
+    ///
+    /// # Safety
+    /// AVX2 and BMI2 must be available.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    unsafe fn write_rice_run_avx2(&mut self, res: &[i32], k: u32) {
+        use core::arch::x86_64::*;
+        debug_assert!(k <= 30 && self.nbits < 8);
+        /// Longest word that fits the accumulator with up to 7 bits pending.
+        const MAX_WORD: u64 = 56;
+        let mask = _mm256_set1_epi32(((1u32 << k) - 1) as i32);
+        let stop = _mm256_set1_epi32(1 << k);
+        let fixed = _mm256_set1_epi32(k as i32 + 1);
+        let long = _mm256_set1_epi32(!63);
+        let shift = _mm_cvtsi32_si128(k as i32);
+        let low = _mm256_set1_epi64x(0xffff_ffff);
+        let mut steps = res.chunks_exact(8);
+        // A step writes at most eight words' worth of 56 bits, and every store
+        // is eight bytes wide: room for all of them at once.
+        self.buf.reserve(res.len() * 7 + 8);
+        let (mut acc, mut nbits) = (self.acc, u64::from(self.nbits));
+        let mut at = self.buf.as_mut_ptr().add(self.buf.len());
+        macro_rules! put {
+            ($word:expr, $len:expr) => {{
+                let len: u64 = $len;
+                acc = (acc << len) | $word;
+                nbits += len;
+                // SAFETY: inside the reservation, see there.
+                (at as *mut [u8; 8]).write((acc << (64 - nbits)).to_be_bytes());
+                at = at.add((nbits >> 3) as usize);
+                nbits &= 7;
+            }};
+        }
+        for step in &mut steps {
+            let v = _mm256_loadu_si256(step.as_ptr() as *const __m256i);
+            let u = _mm256_xor_si256(_mm256_add_epi32(v, v), _mm256_srai_epi32::<31>(v));
+            let q = _mm256_srl_epi32(u, shift);
+            if _mm256_testz_si256(q, long) != 0 {
+                let code = _mm256_or_si256(_mm256_and_si256(u, mask), stop);
+                let len = _mm256_add_epi32(q, fixed);
+                // Two codewords to a 64-bit lane, the earlier one above.
+                let len2 = _mm256_srli_epi64::<32>(len);
+                let pair = _mm256_or_si256(
+                    _mm256_sllv_epi64(_mm256_and_si256(code, low), len2),
+                    _mm256_srli_epi64::<32>(code),
+                );
+                let pair_len = _mm256_and_si256(_mm256_add_epi32(len, len2), low);
+                // Two such lanes to the lower one.
+                let len4 = _mm256_unpackhi_epi64(pair_len, pair_len);
+                let quad = _mm256_or_si256(
+                    _mm256_sllv_epi64(pair, len4),
+                    _mm256_unpackhi_epi64(pair, pair),
+                );
+                let quad_len = _mm256_add_epi64(pair_len, len4);
+                let first = |v| _mm_cvtsi128_si64(_mm256_castsi256_si128(v)) as u64;
+                let second = |v| _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(v)) as u64;
+                let (a, b) = (first(quad_len), second(quad_len));
+                if a <= MAX_WORD && b <= MAX_WORD {
+                    put!(first(quad), a);
+                    put!(second(quad), b);
+                    continue;
+                }
+            }
+            // SAFETY: `at` is within the buffer's capacity and everything below
+            // it has been written.
+            self.buf.set_len(at.offset_from(self.buf.as_ptr()) as usize);
+            (self.acc, self.nbits) = (acc, nbits as u32);
+            self.write_rice_run_body(step, k);
+            (acc, nbits) = (self.acc, u64::from(self.nbits));
+            self.buf.reserve(res.len() * 7 + 8);
+            at = self.buf.as_mut_ptr().add(self.buf.len());
+        }
+        // SAFETY: as above.
+        self.buf.set_len(at.offset_from(self.buf.as_ptr()) as usize);
+        (self.acc, self.nbits) = (acc, nbits as u32);
+        self.write_rice_run_body(steps.remainder(), k);
     }
 
     #[inline(always)]
