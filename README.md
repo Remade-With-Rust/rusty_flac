@@ -13,482 +13,162 @@
 [![Remade With Rust](https://img.shields.io/badge/Remade%20With-Rust-000?logo=rust&logoColor=fff)](https://github.com/remade-with-rust)
 [![By Mata Network](https://img.shields.io/badge/by-Mata%20Network-5b2be0)](https://www.mata.network)
 
-> **rusty_flac** is a ground-up, pure-**Rust** FLAC **encoder and decoder**:
-> no required dependencies, no C, no FFI, `no_std` + `alloc` ready. It
-> **encodes 17% faster and decodes 23%
-> faster than FFmpeg** while producing **smaller files on every benchmarked
-> content class** — and every stream is verified **losslessly interoperable in
-> both directions** (FFmpeg decodes ours bit-exact; we decode FFmpeg's
-> bit-exact). The four SIMD kernels are the only `unsafe` in the crate, and
-> each one is gated **bit-identical** against the scalar twin it ships with.
+**Fast, lossless FLAC encoding and decoding in pure Rust.** No C, no FFI and no
+required dependencies.
 
-Part of **[Remade With Rust](https://github.com/Remade-With-Rust)** by
-**[Mata Network](https://www.mata.network/)** — the FLAC codec inside
-**[remade_ffmpeg_rs](https://github.com/Remade-With-Rust/remade_ffmpeg_rs)**,
-our memory-safe FFmpeg alternative, alongside
-**[FFAI](https://github.com/Remade-With-Rust/FFAI)**, the AI media toolkit.
-[Jump to the ecosystem ↓](#the-remade-with-rust-ecosystem)
-
----
-
-## ⚡ The headline
-
-A pure-Rust lossless audio codec that beats the C reference on **speed and
-compression at the same time**, without giving up a byte of interoperability:
-
-- **0.3.0: about half the instructions per encode, 9-12% fewer per decode.**
-  Encode at levels 5 and 8 is 39-44% faster than 0.2.2 at 44.1 kHz and 33-40%
-  at 96 kHz on the wall clock, and 15-bit LPC coefficients cut level-8 output
-  by 3.2%. Twenty of the speed wins are byte-identical, each confirmed on
-  the wall clock. Against libFLAC 1.5.0
-  (`flac`), whole process including file I/O: level 8 encodes **2.4x faster at
-  44.1 kHz and 3.9x faster at 96 kHz**, level 5 matches its speed with smaller
-  output at 44.1 kHz, and decode is 16% faster at 16-bit (details below).
-
-- **Faster than FFmpeg on both sides** (measured at 0.2.2; 0.3.0 is faster
-  still). Encode at the maximum compression level ran **0.83× FFmpeg's CPU
-  time** (17.3% faster); decode **0.77×** (22.7% faster). Measured pinned,
-  CPU-time, ABBA-interleaved, 31 pairs — **31/31 wins on both, z = 5.57**
-  (method below).
-- **Smaller output on every gate clip.** Across the standing gate matrix
-  (music / sine / noise / pink noise / silence × 16-bit and 24-bit × two
-  levels), rusty_flac's files are smaller than FFmpeg's on **20 of 20**
-  combos — −0.4…−4.6% on real music, −87% on silence.
-- **Lossless and interoperable, proven both directions.** Every gate clip
-  round-trips bit-exact: FFmpeg decodes our streams to the exact source PCM,
-  and we decode FFmpeg's streams to the exact source PCM. STREAMINFO carries
-  the spec's MD5 signature, so `flac -t` verifies our output too.
-- **No required dependencies.** No C, no FFI — the bit I/O, CRCs,
-  MD5, LPC analysis, Rice coding and all four stereo modes are in this crate.
-  `unsafe` is confined to runtime-detected AVX2/BMI2 kernels (autocorrelation,
-  windowing, Rice sums and planning, fixed-order estimation, LPC residual and
-  restore, Rice reading and writing), each with a portable twin kept as oracle
-  and fallback and gated **bit-identical** by tests, plus a few writes into
-  reserved buffers with their initialization proven at the site. On any other
-  CPU you get the same bytes.
-
-| | FFmpeg flac (C) | **rusty_flac (Rust)** |
-|---|---|---|
-| C/C++ in the dependency tree | all of it | **none** |
-| Dependencies | libavcodec/libavutil | **none required** (optional pure-Rust `libm` for `no_std`) |
-| Encode CPU (level 8) | 1.00× | **0.83× — 17.3% faster** |
-| Decode CPU | 1.00× | **0.77× — 22.7% faster** |
-| Output size, 20-combo gate matrix | baseline | **smaller on 20/20** |
-| Lossless interop | — | **both directions, bit-exact, gated** |
-| License | LGPL/GPL | **Apache-2.0** (embed freely) |
-
-### Performance (single core, this machine)
-
-**0.3.0 against libFLAC 1.5.0** (`flac`, the C reference), 60 s of stereo
-guitar at 44.1 kHz/16 and its 96 kHz/24 render. Whole process for both,
-including file read, write and the STREAMINFO MD5; interleaved, pinned to
-one core, best of 18 (the host was busy, so medians are not quoted). Every
-output is checked: our streams pass `flac -t`, and our decode matches
-`flac -d` byte for byte.
-
-| workload | rusty_flac 0.3.0 | flac 1.5.0 | time | size vs flac |
-|---|---:|---:|---:|---:|
-| Encode 44.1 kHz/16, level 8 | **88.9 ms** | 215.2 ms | **0.41x (2.4x faster)** | +1.2% |
-| Encode 44.1 kHz/16, level 5 | **79.4 ms** | 85.9 ms | **0.92x** | **-0.1%** |
-| Encode 96 kHz/24, level 8 | **256.0 ms** | 1,006.6 ms | **0.25x (3.9x faster)** | +4.0% |
-| Encode 96 kHz/24, level 5 | 243.3 ms | 230.2 ms | 1.06x | +1.3% |
-| Decode 44.1 kHz/16 | **45.9 ms** | 54.6 ms | **0.84x** | |
-| Decode 96 kHz/24 | 143.4 ms | 144.3 ms | 0.99x | |
-
-**0.3.0 against 0.2.2** (same files): encode at levels 5/8 executes
-**-48.0% / -51.6%** instructions at 44.1 kHz and **-45.5% / -45.6%** at
-96 kHz (callgrind, deterministic), and runs **39% / 44%** and **40% / 33%**
-faster on the wall clock (pinned, interleaved, best of 25). Decode executes
-**-9%** on `flac -8` streams and **-12%** on `flac -5` streams. What changed
-is in the [changelog](CHANGELOG.md).
-
-**FFmpeg 8.1.2**, measured at 0.2.2:
-
-Measured against FFmpeg 8.1.2's native `flac` encoder/decoder over a 180 s
-44.1 kHz stereo music clip (guitar / piano / vocal corpus):
-
-| workload | rusty_flac | FFmpeg | ratio |
-|---|---:|---:|---:|
-| **Encode**, `-compression_level 8` | **672 ms** | 813 ms | **0.83× — 31/31 wins, z = 5.57** |
-| **Decode** (FFmpeg-encoded stream) | **266 ms** | 344 ms | **0.77× — 31/31 wins, z = 5.57** |
-
-Size at matched level, the standing gate table (excerpt):
-
-| clip | level | rusty_flac | FFmpeg | delta |
-|---|---|---:|---:|---:|
-| stereo guitar (s24) | L8 | 539,087 | 565,122 | **−4.6%** |
-| stereo piano (s16) | L8 | 334,330 | 346,299 | **−3.5%** |
-| pink noise (s24) | L8 | 1,057,412 | 1,065,512 | **−0.8%** |
-| vocal (s16) | L8 | 839,291 | 847,315 | **−0.9%** |
-| silence (s16) | L8 | 1,173 | 9,137 | **−87.2%** |
-
-<sub>**Method** (the discipline is the point): both binaries pinned to one
-core at High priority, measuring **CPU time** not wall (a busy box counts
-descheduled time against wall), arms **ABBA-alternated**, 31 pairs, reported
-as a paired win-rate with a z-score. Work parity is checked (both arms code
-the identical PCM; outputs are verified lossless before anything is timed),
-and a null arm (FFmpeg vs itself) bounds the noise floor. Cross-implementation
-ratios are quoted at N = 31 because smaller N provably drifts — an earlier
-N = 15 read of the same quantity moved 5 points by N = 31.</sub>
-
-<sub>**Where the speed comes from** (each brick landed byte-identical or
-size-gated): an accumulator bit writer and table CRCs; cached apodization
-windows; an exact bottom-up sum-merged Rice partition planner (O(15n) once,
-replacing a 15-parameter scan per partition per order); estimate-gated
-realization — fixed order by one-pass |residual| sums, window winner by
-Levinson estimate, stereo mode by per-arm estimates, with safety margins that
-realize runners-up when estimates are close (total size cost of all gating:
-**+0.09%**, still below FFmpeg); exact AVX2 kernels with bit-identity gate
-tests; an unrolled MD5; a word-at-a-time bit reader with fused Rice reads; and
-pre-sized write-by-index decode buffers.</sub>
-
-### On a microcontroller (ESP32-S3, `no_std`)
-
-The same encoder runs on an ESP32-S3 (240 MHz Xtensa LX7, no f64 hardware)
-with `default-features = false, features = ["libm"]`. These are one-block
-16 kHz mono streams (4,096 samples) of fixed PCM, measured on a Seeed XIAO
-ESP32-S3:
-
-| | 0.1.3 | **0.2.0** |
-|---|---:|---:|
-| encode, level 0 | ~124 ms | **~15 ms** |
-| encode, level 8 | ~169 ms | **~20 ms** (loud content ~26 ms) |
-| peak heap, 8,192-sample stream | 193–209 KB | **124 KB** (140 KB worst case) |
-| faster than real time, 16 kHz mono | 2.4–4.3× | **10–17×** |
-
-<sub>The 0.1.3 row is the Janus team's microphone measurement; the 0.2.0 row
-comes from the retired-instruction and cycle counters over fixed PCM. Details
-and every step are in
-[`docs/plans/esp32-encoder-cost.md`](https://github.com/Remade-With-Rust/rusty_flac/blob/main/docs/plans/esp32-encoder-cost.md).</sub>
-
-What changed:
-- **The windows are a static table.** The full-block window is 5.7 KB of
-  Q15 in flash, so there is no per-stream cosine work.
-- **The LPC autocorrelation is exact integer arithmetic.** On a chip it was
-  57–78 % of the encode as soft-float calls; it is now native 32×32→64
-  multiplies, and the result is identical on every platform.
-- **The largest scratch buffers are shared** between analysis stages, and
-  sized to the signal.
-- **Chunked streams can reuse one encoder** with `Encoder::finish_and_reset`.
-- **Long streams encode in constant memory** with `Encoder::take_frames`:
-  60 s of 48 kHz stereo peaks at the same 167 KB as 5 s (`tests/peak_heap.rs`).
-
-## What is this?
-
-`rusty_flac` encodes and decodes FLAC in pure Rust — the full subset in both
-directions: FIXED and LPC prediction (orders to 12), all four stereo modes
-(independent, left/side, right/side, mid/side), **wasted-bits** detection,
-Rice and **Rice2** partitioned residuals with escape codes, 8/16/24/32-bit
-encode and 4–32-bit decode, up to 8 channels, CRC-8/CRC-16 verification, and the
-STREAMINFO MD5 audio signature. There is no C in the dependency tree — the
-only dependency is optional and pure Rust (`libm`, for `no_std` builds). It
-is a reimplementation of the
-format, not a wrapper, and it is Apache-2.0: embed it in closed-source
-software with no copyleft obligations.
-
-Correctness is enforced by a standing gate matrix, not by hope: every content
-class × bit depth × channel count × compression level must round-trip exactly
-through **two independent decoders** (our own and claxon), and the FFmpeg
-interop gate proves both encode and decode against the reference in both
-directions. The gates found real bugs before release — a spec-invalid
-STREAMINFO on sub-16-sample streams and a missing Rice2 path among them —
-which is exactly what they are for.
-
-## The Remade With Rust ecosystem
-
-<!-- ORG BOILERPLATE — keep identical across repos -->
-
-**Remade With Rust** is an initiative by **[Mata Network](https://www.mata.network/)**
-to rebuild essential C and C++ tools in Rust — for the memory safety, the
-predictable performance, and the freedom of a permissive license. Each project
-is a reimplementation, not a fork: same wire protocols and file formats, new
-code you can actually depend on.
-
-We build the core to production grade and open-source it so the community can
-extend it. No copyleft. No surprises. Just the tools we rely on, made faster and
-safer.
-
-| Project | What it is |
-|---|---|
-| 🎬 **[remade_ffmpeg_rs](https://github.com/Remade-With-Rust/remade_ffmpeg_rs)** | **Our FFmpeg alternative.** Drop-in `ffmpeg` and `ffprobe` binaries — demux → decode → filter → encode → mux, rebuilt as composable Rust crates with **zero GPL/LGPL**. Apache-2.0. `rusty_flac` is its FLAC codec. |
-| 🧠 **[FFAI](https://github.com/Remade-With-Rust/FFAI)** | **Our sister project: media *for* AI.** "The AI media toolkit, remade with rust." Embedded ASR + TTS (**Mercury**), OCR (**Carmenta**) and vision-language captioning (**Argus**) behind an ffmpeg-style, swap-by-name architecture — no Python, no CUDA. MIT OR Apache-2.0. |
-| 🌐 **[Mata Network](https://www.mata.network/)** | **The home page.** *"Stop sacrificing your privacy for convenience."* Sovereign, self-hostable privacy infrastructure — wallet & identity, password manager, contact manager, and a browser extension that stops information leaking as you browse. Remade With Rust is its open-source arm. |
-
-→ All projects: **[github.com/Remade-With-Rust](https://github.com/Remade-With-Rust)**
-
-<!-- /ORG BOILERPLATE -->
-
-## Features
-
-**Encoder** (every stream verified lossless via two independent decoders +
-FFmpeg, with the STREAMINFO MD5 signature `flac -t` checks):
-
-- **FIXED (orders 0–4) and LPC prediction (orders to 12)** with Levinson-
-  Durbin analysis over two Tukey apodization windows (Q15 integer windows and
-  an exact integer autocorrelation, so every platform makes the same
-  decisions), libFLAC-style
-  coefficient quantization with error feedback, and exact-arithmetic residuals
-  the decoder inverts losslessly.
-- **All four stereo modes** — independent, left/side, right/side, mid/side —
-  chosen per block by exact realized cost, with cheap per-arm estimates
-  pruning the arms that can't win before any expensive work happens.
-- **Wasted-bits detection**: content quantized coarser than its container
-  (16-bit audio in a 24-bit file is common in the wild) has its zero LSBs
-  shifted out per subframe — worth **8 bits per sample** on such material,
-  and the difference between −4.6% and +94% against FFmpeg on our gate clip.
-- **Rice + Rice2 partitioned residuals** (partition orders to 8, parameters
-  to k = 30), planned by an exact bottom-up sum merge — every partition order
-  and both methods are costed exactly, in one pass over the residual.
-- **`-compression_level 0..8`** maps to the LPC order searched; CONSTANT and
-  VERBATIM subframes handle silence and incompressible blocks.
-- **8/16/24-bit**, up to **8 channels**, any sample rate; interleaved or
-  planar `i32` input, plus zero-copy-friendly `s16le`/`f32le` byte ingest.
-- **32-bit** (FLAC 1.4 extension): LPC (15-bit coefficients) / FIXED /
-  VERBATIM in i64 arithmetic, channels coded independently (no stereo
-  decorrelation yet). Q30 windows, partial / punchout Tukey windows and an
-  exact quantized-predictor search: on a 384 kHz / 32-bit track, level 8 is
-  3.4 % smaller than `flac -8` (which has stereo).
-- **`EncodeStats`** wiring-audit counters on every decision path — a corpus
-  run proves no path is silently dead and no fallback is silently hot.
-- **Chunked streams**: `Encoder::finish_and_reset` closes one complete stream
-  and starts the next on the same encoder, keeping its buffers and window
-  cache. The bytes are identical to a fresh encoder's.
-
-**Decoder** (validated sample-exact against claxon and FFmpeg on every gate
-clip, in-house and reference-encoded):
-
-- Full subset: CONSTANT / VERBATIM / FIXED / LPC subframes, wasted bits, all
-  four stereo assignments, Rice + Rice2 with escape codes, 4–32-bit sample
-  sizes (including the 33-bit side channel of 32-bit stereo), variable tail
-  blocks.
-- **CRC-8 header and CRC-16 frame verification** on every frame (table-driven,
-  so the check is nearly free); malformed input returns typed errors, never
-  panics.
-- Streaming per-frame API (`Decoder::next_frame` appends planar `i32`) or the
-  one-call `decode()` convenience.
-- Fast by construction: a word-at-a-time left-aligned bit reader, fused
-  single-refill Rice reads, const-order LPC restore, and pre-sized
-  write-by-index buffers (no per-push bookkeeping, no per-frame re-zeroing).
-
-**Shared:**
-
-- **No required dependencies, no C, no FFI.** Bit I/O, CRC-8/16, MD5 — all
-  in-crate. `no_std` + `alloc` with the optional pure-Rust `libm`.
-- **`unsafe` is confined to four AVX2 kernels**, each runtime-detected
-  (`is_x86_feature_detected!`), each with a scalar twin kept as oracle and
-  fallback, each gated **bit-identical** by a dedicated test. Three are
-  integer kernels, exact by construction. The float one (the FMA LPC
-  residual) is engineered to be exact: FMA is used only where every
-  intermediate is an integer below 2⁵³, range-guarded against the decoder's
-  truncation.
-- Every speed brick landed **byte-identical** (verified against the previous
-  binary) or, where the search space changed, size-gated on the corpus with
-  the interop gates green.
-
-## Install
+- **Encodes 2.4–5.3× as fast as the reference `flac -8`** on one core, at close to the
+  same file size.
+- **Decodes at 1,300–5,500× real time**, about twice as fast as symphonia.
+- **Lossless and compatible.** Other FLAC decoders read its files, and it reads theirs.
+- **Runs anywhere.** Servers, desktops, WebAssembly and microcontrollers (`no_std`).
+- **Free to ship.** Apache-2.0, with no copyleft in the dependency tree.
 
 ```sh
 cargo add rusty_flac
 ```
 
-or in `Cargo.toml`:
+## Performance
 
-```toml
-[dependencies]
-rusty_flac = "0.2"
-```
+One core, whole programs including file access, on one minute of each recording:
 
-**Dropping it into `remade_ffmpeg`:** already done — `rff-codec-flac` in
-[remade_ffmpeg_rs](https://github.com/Remade-With-Rust/remade_ffmpeg_rs) is a
-thin adapter over this crate, so `rff -i in.wav out.flac` and FLAC decode in
-the CLI run exactly this code.
+| Encoding | Speed against `flac` 1.5.0 | Speed against FFmpeg 8.0.1 | Size against `flac` |
+|---|---:|---:|---:|
+| CD stereo, level 5 | 1.1–1.5× | 1.7–2.2× | −1.9% to −0.1% |
+| CD stereo, level 8 | **2.4–3.5×** | **2.6–3.6×** | −1.0% to +0.6% |
+| 96 kHz / 24-bit, level 5 | 1.4× | 1.3× | +1.2% |
+| 96 kHz / 24-bit, level 8 | **5.3×** | **2.3×** | +3.9% |
 
-## Quick start
+Files are smaller than FFmpeg's in every case, by 0.2% to 1.5%.
+
+| Decoding `flac -8` files | Times real time | vs symphonia 0.5.5 | vs claxon 0.4 | vs FFmpeg 8.0.1 |
+|---|---:|---:|---:|---:|
+| CD stereo | **2,800–5,500×** | 2.0–2.4× | 2.7–3.4× | 2.6–3.5× |
+| 96 kHz / 24-bit | **1,300×** | 2.0× | 2.6× | 3.0× |
+
+<details>
+<summary>How this was measured</summary>
+
+The CD clips are guitar, piano, vocals and applause; the 96 kHz clip is a resampled
+guitar recording. Every program was pinned to the same core of an x86-64 laptop with
+AVX2, under WSL 2, and the programs took turns: 15 rounds for encoding, 20 for decoding
+against symphonia and claxon, 9 against FFmpeg. The encoding times include starting
+each program, which counts most against FFmpeg. Decoding was timed in-process, and for
+FFmpeg as a process less its time to copy the stream. December 2026, version 0.6.0.
+
+</details>
+
+## Encode
 
 ```rust
-// Encode: 2 channels, 16-bit, 44.1 kHz.
+let (left, right) = (vec![0i32; 44_100], vec![0i32; 44_100]);
+
 let mut enc = rusty_flac::Encoder::new(44_100, 2, 16).unwrap();
-enc.set_compression_level(8);
-enc.push_planar(&[&left, &right]).unwrap();   // or push_interleaved / push_s16le_bytes
+enc.set_compression_level(8); // 0 (fastest) to 8 (smallest, the default)
+enc.push_planar(&[&left, &right]).unwrap();
 let flac: Vec<u8> = enc.finish();
 
-// Decode the whole stream back to planar i32 — bit-exact.
 let (info, channels) = rusty_flac::decode(&flac).unwrap();
 assert_eq!(info.sample_rate, 44_100);
-assert_eq!(channels[0], left);
-assert_eq!(channels[1], right);
+assert_eq!(channels, [left, right]);
 ```
 
-Streaming encode, one frame at a time, in constant memory (a two-hour export
-never holds more than about one block of samples):
+Samples can also come interleaved (`push_interleaved`) or as bytes (`push_s16le_bytes`,
+`push_f32le_bytes`).
 
-```rust
-let mut enc = rusty_flac::Encoder::new(48_000, 2, 24).unwrap();
-let mut file = std::fs::File::create("out.flac")?;
-// STREAMINFO with the totals unknown; patched below once they are known.
-file.write_all(&enc.stream_info_placeholder().stream_header())?;
-for chunk in pcm_chunks {                       // interleaved i32, any length
-    enc.push_interleaved(chunk).unwrap();
-    for frame in enc.take_frames() {            // every complete block so far
-        file.write_all(&frame.data)?;           // frame.first_sample / .samples time it
+**Long recordings** can be written as they arrive, in constant memory:
+
+```rust,no_run
+use std::io::{Seek, SeekFrom, Write};
+
+fn record(chunks: impl Iterator<Item = Vec<i32>>) -> std::io::Result<()> {
+    let mut enc = rusty_flac::Encoder::new(48_000, 2, 24).unwrap();
+    let mut file = std::fs::File::create("out.flac")?;
+    // The totals are not known yet and are filled in at the end.
+    file.write_all(&enc.stream_info_placeholder().stream_header())?;
+    for chunk in chunks {
+        enc.push_interleaved(&chunk).unwrap();
+        for frame in enc.take_frames() {
+            file.write_all(&frame.data)?;
+        }
     }
+    let (last, info) = enc.finish_frames();
+    for frame in last {
+        file.write_all(&frame.data)?;
+    }
+    file.seek(SeekFrom::Start(8))?;
+    file.write_all(&info.to_bytes())
 }
-let (last, info) = enc.finish_frames();         // the short final frame + STREAMINFO
-for frame in last {
-    file.write_all(&frame.data)?;
-}
-file.seek(SeekFrom::Start(8))?;                 // total samples, MD5, frame sizes
-file.write_all(&info.to_bytes())?;
 ```
 
-The frames are byte-identical to what `finish()` writes for the same samples.
-For FLAC in a container, each `frame.data` is one packet and
-`info.metadata_block()` is the configuration: the payload of MP4's `dfLa`
-after its version and flags, and of Matroska's CodecPrivate after `fLaC`.
+For MP4 or Matroska, each `frame.data` is one packet and `info.metadata_block()` is the
+codec configuration. To write many short files, `finish_and_reset` reuses one encoder.
 
-Streaming decode, one frame at a time:
+## Decode
+
+`rusty_flac::decode` returns a whole file as one `Vec<i32>` per channel. `Decoder` goes
+frame by frame, and can interleave and convert to `i16`, `i32` or `f32` as it goes:
 
 ```rust
+# let mut enc = rusty_flac::Encoder::new(44_100, 2, 16).unwrap();
+# enc.push_interleaved(&[0; 8192]).unwrap();
+# let flac = enc.finish();
 let mut dec = rusty_flac::Decoder::new(&flac).unwrap();
-let info = dec.streaminfo().clone();
-let mut out: Vec<Vec<i32>> = (0..info.channels).map(|_| Vec::new()).collect();
-while let Some(_block_len) = dec.next_frame(&mut out).unwrap() {
-    // out accumulates planar samples; drain it here for true streaming.
+let mut pcm: Vec<f32> = Vec::new();
+while dec.next_frame_interleaved(&mut pcm).unwrap().is_some() {
+    // Use `pcm`, then clear it to keep memory constant.
 }
 ```
 
-Wiring-audit stats (how did the encoder actually code this stream?):
+When a container has already split the stream into packets, use `FrameDecoder`.
 
-```rust
-let mut enc = rusty_flac::Encoder::new(44_100, 2, 16).unwrap();
-enc.push_planar(&[&left, &right]).unwrap();
-let (flac, stats) = enc.finish_with_stats();
-println!("LPC {} / FIXED {} / mid-side {}", stats.sub_lpc, stats.sub_fixed, stats.stereo_mid_side);
-```
+## What it supports
 
-Chunked streams, one encoder reused (e.g. a device closing a file per second):
+| | Encode | Decode |
+|---|---|---|
+| Bit depth | 8, 16, 24, 32 | 4 to 32 |
+| Channels | 1 to 8 | 1 to 8 |
+| Prediction | fixed, and LPC to order 12 | fixed, and LPC to order 32 |
+| Stereo | left/side, right/side and mid/side, up to 24-bit | all |
+| Block size | 16 to 65,535 | any |
 
-```rust
-let mut enc = rusty_flac::Encoder::new(16_000, 1, 16).unwrap();
-for chunk in pcm_chunks {                 // &[u8] of s16le, one second each
-    enc.push_s16le_bytes(chunk).unwrap();
-    let flac = enc.finish_and_reset();    // a complete, standalone stream
-    send(flac);
-}
-```
+It writes audio and the stream header. Tags, cover art and seek tables are not written
+yet, and are skipped when decoding.
 
-## Architecture
+## Reliability
 
-```
-src/
-  lib.rs      public API: Encoder, Decoder, decode(), StreamInfo, EncodeStats
-  encode.rs   analysis + coding: windows, autocorrelation, Levinson, quantize,
-              fixed/LPC residuals, Rice/Rice2 partition planning, stereo modes,
-              wasted bits, the AVX2 kernels + their scalar twins
-  decode.rs   streaming frame decoder: subframes, residuals, stereo undo, CRCs
-  bitio.rs    MSB-first accumulator bit writer + word-refill bit reader
-  crc.rs      table-driven CRC-8 (0x07) and CRC-16 (0x8005)
-  md5.rs      unrolled RFC 1321 MD5 for the STREAMINFO audio signature
-  window_table.rs  generated Q15 Tukey tapers for a full block
-tests/
-  gates.rs           the standing content-type gate matrix (two-decoder oracle)
-  stream_identity.rs pinned digest of the encoder's output over a matrix
-  peak_heap.rs       per-stream peak-heap ceilings (counting allocator)
-examples/
-  flacbench.rs    in-process encode/decode bench + stats (runs under rusty_alloc)
-  corpus_size.rs  compression gate over real WAV/FLAC files, lossless-checked
-```
+- **Verified lossless.** Tests encode every kind of content, bit depth, channel count and
+  level, and check the result with this decoder and with claxon.
+- **Integrity checks.** The decoder verifies both checksums of every frame. The encoder
+  writes the MD5 signature that `flac -t` checks.
+- **Safe on damaged files.** Corrupt input returns an error. The decoder is fuzzed with
+  truncated and bit-flipped streams.
+- **The same output everywhere.** AVX2 code is chosen at run time, is tested against
+  portable code and writes the same bytes. With the `libm` feature, output is identical
+  across platforms.
 
-## Benchmarking & the gates
-
-Everything quoted above is reproducible from the repo:
-
-```sh
-# Unit + kernel-identity + content-type gate matrix (two independent decoders):
-cargo test --release
-
-# In-process bench + wiring-audit stats over raw PCM
-# (produce input with: ffmpeg -i in.wav -f s16le in.raw):
-cargo run --release --example flacbench -- in.raw 2 16 8 10
-RUSTY_FLAC_TIMING=1 cargo run --release --example flacbench -- in.raw 2 16 8 1
-
-# The chip's configuration on the host, including the peak-heap gate:
-cargo test --release --no-default-features --features libm
-
-# Compression gate over real audio (bytes per file and level, lossless-checked):
-cargo run --release --example corpus_size -- a.wav b.flac ...
-```
-
-In the `remade_ffmpeg_rs` workspace, `tools/flac_gate.ps1` runs the FFmpeg
-interop gate: every clip × level is encoded by both sides, decoded by the
-*other* side, hash-compared against the source PCM, and size-compared with a
-0.5% tolerance — the run fails if we are ever larger. The pinned ABBA
-CPU-time harness that produced the N = 31 speed verdicts lives alongside it.
-
-## Platform support
-
-| Platform | Status |
-|---|---|
-| Windows | ✅ builds + tests |
-| Linux | ✅ builds + tests |
-| macOS | ✅ builds + tests |
-| `no_std` + `alloc` (`--no-default-features --features libm`) | ✅ checked on `riscv32imac-unknown-none-elf` and `thumbv7em-none-eabihf` in CI |
-| ESP32-S3 (`xtensa-esp32s3-none-elf`, esp-hal) | ✅ runs on hardware; output byte-identical to the host `libm` build |
-
-The AVX2 kernels are runtime-detected — no build flags, no `nasm`, no ISA
-floor. On any CPU without AVX2 (or any non-x86 target) the scalar twins run
-and produce the same bytes.
-
-### `no_std`
+## Microcontrollers and `no_std`
 
 ```toml
 [dependencies]
-rusty_flac = { version = "0.2", default-features = false, features = ["libm"] }
+rusty_flac = { version = "0.6", default-features = false, features = ["libm"] }
 ```
 
-The crate needs an allocator (`alloc`) — the encoder buffers the stream it is
-building — and nothing else. Without `std` there is no runtime AVX2 detection
-and no `RUSTY_FLAC_TIMING`; the encoder's scratch buffers are reused either
-way. The peak heap is gated in bytes per stream (`tests/peak_heap.rs`): about
-103 KB for a 4,096-sample 16-bit mono stream and 124 KB for 8,192 samples.
+It needs only an allocator. A 4,096-sample mono stream peaks at about 103 KB of heap, a
+limit the test suite enforces. On an ESP32-S3, version 0.2.0 encoded 16 kHz mono at 10–17×
+real time.
 
-The `libm` feature is what makes an encoder on a chip and an encoder on a host
-produce the **same bytes** for the same samples. The windows and the
-autocorrelation are already integer and platform-independent; `libm` routes
-the few remaining transcendentals (LPC quantisation, the order estimate)
-through the deterministic pure-Rust `libm` instead of the platform's. Build
-the host side with `--features libm` too when you want that guarantee.
+The minimum Rust version is 1.85. CI covers Linux, macOS, Windows, RISC-V and Cortex-M.
 
-## Roadmap
+## Part of Remade With Rust
 
-- [x] Bitstream core: framing, UTF-8 frame numbers, CRC-8/16, STREAMINFO + MD5
-- [x] FIXED + LPC prediction, two-window Levinson analysis, error-feedback
-      coefficient quantization
-- [x] Partitioned Rice residuals with an exact one-pass sum-merged planner
-- [x] All four stereo modes with estimate-gated arm realization
-- [x] **Wasted-bits** support (encode + decode)
-- [x] **Rice2** (5-bit parameters, k ≤ 30) with per-level method choice
-- [x] In-house decoder: full subset, CRC-verified, claxon dropped
-- [x] Exact AVX2 kernels (autocorrelation, Rice sums, fixed-order estimate,
-      FMA LPC residual) with scalar twins + bit-identity gates
-- [x] Standing gates: content matrix × two decoders; FFmpeg interop both
-      directions; size-parity tolerance
-- [x] **Faster than FFmpeg on encode (0.83×) and decode (0.77×) with smaller
-      output on 20/20 gate combos**
-- [x] **Microcontroller-ready encode**: integer autocorrelation, static windows,
-      byte-gated peak heap, `finish_and_reset` for chunked streams (0.2.0)
-- [ ] Streaming encode API (fixed-latency block push, bounded memory)
-- [x] 32-bit encode: LPC / FIXED / VERBATIM, independent channels
-- [ ] 32-bit encode: stereo decorrelation (33-bit side channel)
-- [ ] Seek-table and metadata (Vorbis comment / picture) blocks
-- [ ] ffmpeg-style level→work-point mapping for L0–L5 (today the level knob
-      maps to LPC order only, so our L0 is ~10% smaller but slower than
-      FFmpeg's fixed-only L0)
+`rusty_flac` is the FLAC codec of
+**[remade_ffmpeg_rs](https://github.com/Remade-With-Rust/remade_ffmpeg_rs)**, a pure-Rust
+rebuild of FFmpeg with the same command line. More projects are at
+**[github.com/Remade-With-Rust](https://github.com/Remade-With-Rust)**.
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE). No GPL/LGPL anywhere in the dependency
-tree — the only (optional) dependency, `libm`, is MIT OR Apache-2.0.
+Apache-2.0. See [LICENSE](LICENSE).
 
 ## About Mata Network
 

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.5.2...v0.6.0) - 2026-12-16
+
+Output is byte-identical to 0.5.2, and the API is unchanged.
+
+### Performance
+
+- Encoding is 1.42-1.57x faster at levels 0, 5 and 8, and 2.42x faster on loud
+  24-bit audio.
+- Decoding is 1.32-1.56x faster on 16-bit audio and 1.13-1.18x on 24-bit.
+
+### Fixed
+
+- `decode` no longer reserves memory for the sample count a file claims. A single
+  damaged byte in the header could make it ask for gigabytes and abort the process.
+
+### Other
+
+- Shorter README with new measurements.
+
 ## [0.5.2](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.5.1...v0.5.2) - 2026-11-23
 
 ### Other
