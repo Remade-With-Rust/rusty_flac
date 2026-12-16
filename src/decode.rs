@@ -944,6 +944,70 @@ fn decode_residual(
 /// exact mod 2^32 in any order, so this equals the textbook form bit for
 /// bit (`restore_fixed_ref` in the tests).
 fn restore_fixed(buf: &mut [i32], order: usize) {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports the feature the kernel was compiled for.
+        let done = unsafe {
+            match order {
+                1 => restore_fixed_avx2::<1>(buf),
+                2 => restore_fixed_avx2::<2>(buf),
+                3 => restore_fixed_avx2::<3>(buf),
+                4 => restore_fixed_avx2::<4>(buf),
+                _ => return,
+            }
+        };
+        // The rest, with the last samples restored as its warm-up.
+        return restore_fixed_scalar(&mut buf[done - order..], order);
+    }
+    restore_fixed_scalar(buf, order)
+}
+
+/// [`restore_fixed`] eight samples at a time; returns how many samples of `buf`
+/// are done.
+///
+/// A residual of order k is a k-th difference, so undoing it is k running sums
+/// one after the other, each over the last one's output. Within a vector a
+/// running sum is three shifted adds, and what came before is one more.
+///
+/// # Safety
+/// AVX2 must be available; `ORDER` in `1..=4` and at most `buf.len()`.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn restore_fixed_avx2<const ORDER: usize>(buf: &mut [i32]) -> usize {
+    use core::arch::x86_64::*;
+    // Where each sum stands after the warm-up: the differences at its last
+    // sample, from order ORDER - 1 down to the sample itself.
+    let mut carry = [_mm256_setzero_si256(); ORDER];
+    let mut diffs = [0i32; ORDER];
+    diffs.copy_from_slice(&buf[..ORDER]);
+    for (k, c) in carry.iter_mut().rev().enumerate() {
+        *c = _mm256_set1_epi32(diffs[ORDER - 1]);
+        for i in (k + 1..ORDER).rev() {
+            diffs[i] = diffs[i].wrapping_sub(diffs[i - 1]);
+        }
+    }
+    let top = _mm256_set1_epi32(7);
+    let mut done = ORDER;
+    for block in buf[ORDER..].chunks_exact_mut(8) {
+        let at = block.as_mut_ptr() as *mut __m256i;
+        let mut v = _mm256_loadu_si256(at);
+        for c in &mut carry {
+            v = _mm256_add_epi32(v, _mm256_slli_si256::<4>(v));
+            v = _mm256_add_epi32(v, _mm256_slli_si256::<8>(v));
+            // The lower half's sum into every lane of the upper half.
+            let low = _mm256_permute2x128_si256::<0x08>(v, v);
+            v = _mm256_add_epi32(v, _mm256_shuffle_epi32::<0xff>(low));
+            v = _mm256_add_epi32(v, *c);
+            *c = _mm256_permutevar8x32_epi32(v, top);
+        }
+        _mm256_storeu_si256(at, v);
+        done += 8;
+    }
+    done
+}
+
+/// The portable [`restore_fixed`].
+fn restore_fixed_scalar(buf: &mut [i32], order: usize) {
     let (warm, rest) = buf.split_at_mut(order);
     match order {
         0 => {}
