@@ -140,6 +140,9 @@ struct EncodeScratch {
     words: Vec<u64>,
     /// `autocorrelation` output, lags `0..=max_order`.
     autoc: Vec<f64>,
+    /// `plan_partitions`' Rice sums where every one fits 32 bits (16-bit audio
+    /// always, at the default block size), half the size of a row in `words`.
+    sums: Vec<u32>,
     /// `plan_partitions` per-level Rice parameters for the two coding methods
     /// (transient within a plan; the winner is copied out).
     ks0: Vec<u32>,
@@ -1192,6 +1195,35 @@ fn zigzag(v: i32) -> u32 {
     ((v << 1) ^ (v >> 31)) as u32
 }
 
+/// The word a shifted sum is kept in: `u32` where every sum of a block fits,
+/// `u64` otherwise.
+trait SumWord: Copy + Default + core::ops::AddAssign + core::ops::Add<Output = Self> {
+    fn from_u32(v: u32) -> Self;
+    fn wide(self) -> u64;
+}
+
+impl SumWord for u32 {
+    #[inline(always)]
+    fn from_u32(v: u32) -> u32 {
+        v
+    }
+    #[inline(always)]
+    fn wide(self) -> u64 {
+        self.into()
+    }
+}
+
+impl SumWord for u64 {
+    #[inline(always)]
+    fn from_u32(v: u32) -> u64 {
+        v.into()
+    }
+    #[inline(always)]
+    fn wide(self) -> u64 {
+        self
+    }
+}
+
 /// `sums[k] = Σ (zigzag(v) >> k)` over a residual slice, for k = 0..=14.
 /// The exact Rice bit cost at parameter k is `sums[k] + cnt·(1 + k)` — one
 /// pass yields every parameter's exact cost. Integer sums, so the AVX2 path
@@ -1202,7 +1234,7 @@ fn zigzag(v: i32) -> u32 {
 /// Only `out.len()` sums are produced (k = 0..out.len()): the caller sizes
 /// `out` to the residual's top bit, above which every sum is zero.
 #[inline]
-fn rice_sums_into(res: &[i32], out: &mut [u64]) {
+fn rice_sums_into<W: SumWord>(res: &[i32], out: &mut [W]) {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
         if std::arch::is_x86_feature_detected!("avx2")
@@ -1232,7 +1264,7 @@ fn rice_sums_into(res: &[i32], out: &mut [u64]) {
 /// also fit 32 bits — always, for 16-bit audio — the sums are accumulated in
 /// u32 (exact, and one add per term instead of a 64-bit add with carry on a
 /// 32-bit core).
-fn rice_sums_scalar_into(res: &[i32], out: &mut [u64]) {
+fn rice_sums_scalar_into<W: SumWord>(res: &[i32], out: &mut [W]) {
     let top = out.len() - 1;
     let cnt_bits = usize::BITS - res.len().leading_zeros();
     if out.len() <= RICE_KMAX && top as u32 + cnt_bits <= 32 {
@@ -1245,27 +1277,28 @@ fn rice_sums_scalar_into(res: &[i32], out: &mut [u64]) {
         // (constant indices), no per-k loop. The generic loop below costs 9
         // instructions per (sample, k) on Xtensa (shift-amount setup, load,
         // add, store, loop control); opt-level "s" does not unroll it.
-        if let Some(row) = RICE_ROWS.get(out.len()) {
-            return row(res, out);
-        }
         let mut acc = [0u32; RICE_KMAX];
         let acc = &mut acc[..out.len()];
-        for &v in res {
-            let u = zigzag(v);
-            for (k, a) in acc.iter_mut().enumerate() {
-                *a += u >> k;
+        if let Some(row) = RICE_ROWS.get(acc.len()) {
+            row(res, acc);
+        } else {
+            for &v in res {
+                let u = zigzag(v);
+                for (k, a) in acc.iter_mut().enumerate() {
+                    *a += u >> k;
+                }
             }
         }
         for (o, &a) in out.iter_mut().zip(acc.iter()) {
-            *o = a as u64;
+            *o = W::from_u32(a);
         }
         return;
     }
-    out.fill(0);
+    out.fill(W::default());
     for &v in res {
         let u = zigzag(v);
         for (k, s) in out.iter_mut().enumerate() {
-            *s += (u >> k) as u64;
+            *s += W::from_u32(u >> k);
         }
     }
 }
@@ -1274,15 +1307,13 @@ fn rice_sums_scalar_into(res: &[i32], out: &mut [u64]) {
 macro_rules! rice_rows {
     ($($name:ident, $n:literal, $($k:literal)+;)+) => {
         $(
-            fn $name(res: &[i32], out: &mut [u64]) {
+            fn $name(res: &[i32], out: &mut [u32]) {
                 let mut acc = [0u32; $n];
                 for &v in res {
                     let u = zigzag(v);
                     $(acc[$k] += u >> $k;)+
                 }
-                for (o, a) in out.iter_mut().zip(acc) {
-                    *o = a as u64;
-                }
+                out.copy_from_slice(&acc);
             }
         )+
     };
@@ -1311,7 +1342,7 @@ rice_rows! {
 }
 
 /// Row bodies by width (index 0 unused: a row always has k = 0).
-type RiceRow = fn(&[i32], &mut [u64]);
+type RiceRow = fn(&[i32], &mut [u32]);
 static RICE_ROWS: [RiceRow; 21] = [
     rice_row_1,
     rice_row_1,
@@ -1360,7 +1391,7 @@ fn rice_stride(res: &[i32]) -> usize {
 /// zigzagged value is below `2^(out.len() - 1)` and below 2^16.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx2,popcnt")]
-unsafe fn rice_sums_planes(res: &[i32], out: &mut [u64]) {
+unsafe fn rice_sums_planes<W: SumWord>(res: &[i32], out: &mut [W]) {
     use core::arch::x86_64::*;
     debug_assert!(res
         .iter()
@@ -1376,11 +1407,11 @@ unsafe fn rice_sums_planes(res: &[i32], out: &mut [u64]) {
         };
         let a = _mm256_packus_epi32(fold(0), fold(1));
         let b = _mm256_packus_epi32(fold(2), fold(3));
-        let mut sum = 0u64;
+        let mut sum = W::default();
         let mut planes = |mut bytes: __m256i, low: usize, n: usize| {
             for k in (low..low + n).rev() {
                 let set = (_mm256_movemask_epi8(bytes) as u32).count_ones();
-                sum = 2 * sum + u64::from(set);
+                sum = sum + sum + W::from_u32(set);
                 out[k] += sum;
                 bytes = _mm256_add_epi8(bytes, bytes);
             }
@@ -1421,7 +1452,7 @@ unsafe fn rice_sums_planes(res: &[i32], out: &mut [u64]) {
 /// `2^(out.len() - 1)`.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx2,popcnt")]
-unsafe fn rice_sums_planes_wide(res: &[i32], out: &mut [u64]) {
+unsafe fn rice_sums_planes_wide<W: SumWord>(res: &[i32], out: &mut [W]) {
     use core::arch::x86_64::*;
     // A full row says nothing of the bits above it.
     let bits = if out.len() > RICE_KMAX {
@@ -1437,13 +1468,13 @@ unsafe fn rice_sums_planes_wide(res: &[i32], out: &mut [u64]) {
             _mm256_xor_si256(_mm256_add_epi32(v, v), _mm256_srai_epi32::<31>(v))
         };
         let v = [fold(0), fold(1), fold(2), fold(3)];
-        let mut sum = 0u64;
+        let mut sum = W::default();
         // Count bits `low..low + n`, the top one first; `bytes` holds them.
         let mut planes = |bytes: __m256i, low: usize, n: usize| {
             let mut bytes = _mm256_sll_epi16(bytes, _mm_cvtsi32_si128(8 - n as i32));
             for k in (low..low + n).rev() {
                 let set = (_mm256_movemask_epi8(bytes) as u32).count_ones();
-                sum = 2 * sum + u64::from(set);
+                sum = sum + sum + W::from_u32(set);
                 if let Some(o) = out.get_mut(k) {
                     *o += sum;
                 }
@@ -1501,10 +1532,10 @@ unsafe fn rice_sums_planes_wide(res: &[i32], out: &mut [u64]) {
 /// ascending scan took k + 1 -- the planner runs it on every partition of
 /// every level, twice.
 #[inline]
-fn best_k_from_sums(sums: &[u64], cnt: u64, kmax: usize) -> (u32, u64) {
+fn best_k_from_sums<W: SumWord>(sums: &[W], cnt: u64, kmax: usize) -> (u32, u64) {
     let top = kmax.min(sums.len() - 1);
-    let cost = |k: usize| sums[k] + cnt * (1 + k as u64);
-    let mean = sums[0].checked_div(cnt).unwrap_or(0);
+    let cost = |k: usize| sums[k].wide() + cnt * (1 + k as u64);
+    let mean = sums[0].wide().checked_div(cnt).unwrap_or(0);
     let mut k = ((u64::BITS - mean.leading_zeros()) as usize)
         .saturating_sub(1)
         .min(top);
@@ -1620,25 +1651,43 @@ fn plan_partitions_body(
     p: usize,
     scratch: &mut EncodeScratch,
 ) -> ResidualPlan {
-    let max_po = max_partition_order(bs, p);
-    let finest_parts = 1usize << max_po;
-    let finest_size = bs >> max_po;
-
-    // Partition-sum scratch and the two per-level Rice-parameter buffers are
-    // all encoder-owned and reused across every plan for the encoder's life.
-    // The sums were a fresh `Vec` per call on the no_std path (no
-    // thread-local) — the largest single analysis allocation — and ks0/ks1
-    // were a fresh pair per plan. Disjoint fields, so borrowed together.
     let EncodeScratch {
-        words: sums,
+        words,
+        sums,
         ks0,
         ks1,
         ..
     } = scratch;
+    let stride = rice_stride(res);
+    // Below a full row every value is below 2^(stride - 1), and a sum has at
+    // most `bs` of them.
+    let count_bits = usize::BITS - bs.leading_zeros();
+    if stride <= RICE_KMAX && stride as u32 - 1 + count_bits <= 32 {
+        plan_rows(res, bs, p, stride, sums, ks0, ks1)
+    } else {
+        plan_rows(res, bs, p, stride, words, ks0, ks1)
+    }
+}
+
+/// [`plan_partitions`] over sums of one word size, in `sums`; `ks0` and `ks1`
+/// are scratch as well. All three belong to the encoder and are reused for
+/// every plan of its life.
+#[inline(always)]
+fn plan_rows<W: SumWord>(
+    res: &[i32],
+    bs: usize,
+    p: usize,
+    stride: usize,
+    sums: &mut Vec<W>,
+    ks0: &mut Vec<u32>,
+    ks1: &mut Vec<u32>,
+) -> ResidualPlan {
+    let max_po = max_partition_order(bs, p);
+    let finest_parts = 1usize << max_po;
+    let finest_size = bs >> max_po;
     {
-        let stride = rice_stride(res);
         regrow(sums, finest_parts * stride);
-        sums.resize(finest_parts * stride, 0);
+        sums.resize(finest_parts * stride, W::default());
         let mut idx = 0usize;
         for (part, row) in sums.chunks_exact_mut(stride).enumerate() {
             let cnt = if part == 0 {
@@ -1766,7 +1815,7 @@ fn write_partitioned_residual(
 /// allocation is freed first: its contents are dead, and a grow through
 /// `realloc` would hold old and new at once — on a first-fit embedded heap
 /// that is the encoder's peak.
-fn regrow(buf: &mut Vec<u64>, len: usize) {
+fn regrow<T>(buf: &mut Vec<T>, len: usize) {
     buf.clear();
     if buf.capacity() < len {
         *buf = Vec::with_capacity(len);
