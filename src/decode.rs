@@ -7,6 +7,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 use crate::bitio::BitReader;
 use crate::crc::{crc16, crc8};
@@ -503,13 +504,33 @@ fn write_interleaved<S: Sample>(
     scale: Scale,
     out: &mut Vec<S>,
 ) {
+    let total = bs * chans.len();
+    out.reserve(total);
+    fill_interleaved(
+        chans,
+        bs,
+        ch_assign,
+        scale,
+        &mut out.spare_capacity_mut()[..total],
+    );
+    // SAFETY: the `total` places after the old end were reserved and, by
+    // `fill_interleaved`, each written.
+    unsafe { out.set_len(out.len() + total) };
+}
+
+/// The body of [`write_interleaved`]: writes every place of `dst`, which has
+/// `bs` for each channel.
+#[inline(always)]
+fn fill_interleaved<S: Sample>(
+    chans: &[Vec<i32>],
+    bs: usize,
+    ch_assign: u32,
+    scale: Scale,
+    dst: &mut [MaybeUninit<S>],
+) {
     let nch = chans.len();
-    let start = out.len();
-    // The fill is the block's size (cache-resident when the caller reuses
-    // `out` per frame); every slot is then overwritten.
-    out.resize(start + bs * nch, S::default());
-    let dst = &mut out[start..];
-    let cv = |v: i32| S::from_native(v, scale);
+    assert_eq!(dst.len(), bs * nch);
+    let cv = |v: i32| MaybeUninit::new(S::from_native(v, scale));
     match chans {
         [m] => {
             for (d, &v) in dst.iter_mut().zip(&m[..bs]) {
