@@ -1079,7 +1079,66 @@ fn restore_lpc(buf: &mut [i32], qlp: &[i32], shift: u32, bps: u32) {
             }
         };
     }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("bmi2") {
+        // SAFETY: the CPU supports the feature the kernels were compiled for.
+        unsafe {
+            match qlp.len() {
+                2 => return restore_lpc_short::<2>(buf, qlp, shift),
+                3 => return restore_lpc_short::<3>(buf, qlp, shift),
+                4 => return restore_lpc_short::<4>(buf, qlp, shift),
+                _ => {}
+            }
+        }
+    }
     restore_lpc_scalar(buf, qlp, shift)
+}
+
+/// LPC restore for orders 2..=4 with the whole history in registers: four
+/// samples a trip, so its members change roles in the source and not by moves,
+/// and BMI2's shift, which takes its count from any register.
+///
+/// # Safety
+/// BMI2 must be available; `ORDER` in `2..=4`, `qlp` that long and `buf` at
+/// least.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "bmi2")]
+unsafe fn restore_lpc_short<const ORDER: usize>(buf: &mut [i32], qlp: &[i32], shift: u32) {
+    debug_assert!((2..=4).contains(&ORDER) && qlp.len() == ORDER && buf.len() >= ORDER);
+    let c = |j: usize| qlp.get(j).map_or(0, |&v| i64::from(v));
+    let (c0, c1, c2, c3) = (c(0), c(1), c(2), c(3));
+    let (warm, rest) = buf.split_at_mut(ORDER);
+    let h = |lag: usize| ORDER.checked_sub(lag).map_or(0, |i| i64::from(warm[i]));
+    let (mut h3, mut h2, mut h1, mut h0) = (h(4), h(3), h(2), h(1));
+    macro_rules! step {
+        ($slot:expr, $h3:ident, $h2:ident, $h1:ident, $h0:ident) => {{
+            let mut sum = c1 * $h1;
+            if ORDER > 2 {
+                sum += c2 * $h2;
+            }
+            if ORDER > 3 {
+                sum += c3 * $h3;
+            }
+            // The newest sample last: the recurrence runs through it.
+            sum += c0 * $h0;
+            let x = $slot.wrapping_add((sum >> shift) as i32);
+            *$slot = x;
+            i64::from(x)
+        }};
+    }
+    let mut chunks = rest.chunks_exact_mut(4);
+    for q in &mut chunks {
+        let [s0, s1, s2, s3] = q else { unreachable!() };
+        let x0 = step!(s0, h3, h2, h1, h0);
+        let x1 = step!(s1, h2, h1, h0, x0);
+        let x2 = step!(s2, h1, h0, x0, x1);
+        let x3 = step!(s3, h0, x0, x1, x2);
+        (h3, h2, h1, h0) = (x0, x1, x2, x3);
+    }
+    for slot in chunks.into_remainder() {
+        let x = step!(slot, h3, h2, h1, h0);
+        (h3, h2, h1, h0) = (h2, h1, h0, x);
+    }
 }
 
 /// LPC restore for orders 5..=12 in 32-bit arithmetic, the older taps ahead of
