@@ -452,17 +452,19 @@ impl<'a> BitReader<'a> {
     /// to signed residuals — exactly `read_rice` + un-zigzag per slot, but
     /// with the window held in registers for the whole run. `None` = the
     /// stream ended mid-run (`out` is then partly written).
+    ///
+    /// `cpu` is [`RiceCpu::detect`]'s answer, asked for once per residual and not
+    /// per run, of which a block can have hundreds.
     #[inline]
-    pub fn read_rice_signed_run(&mut self, k: u32, out: &mut [i32]) -> Option<()> {
+    pub fn read_rice_signed_run(&mut self, k: u32, out: &mut [i32], cpu: RiceCpu) -> Option<()> {
         debug_assert!(k <= 30);
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("bmi2")
-            && std::arch::is_x86_feature_detected!("lzcnt")
-        {
-            // SAFETY: the CPU supports the features the twin was compiled for.
+        if cpu.0 {
+            // SAFETY: `RiceCpu` is only true where `detect` found the features
+            // the twin was compiled for.
             return unsafe { self.rice_run_avx2(k, out) };
         }
+        let _ = cpu;
         self.rice_run(k, out)
     }
 
@@ -551,6 +553,23 @@ impl<'a> BitReader<'a> {
         self.nbits = n;
         unfold(&mut out[..i], k);
         i
+    }
+}
+
+/// Whether the CPU has what the fast Rice loop is compiled for.
+#[derive(Clone, Copy)]
+pub struct RiceCpu(bool);
+
+impl RiceCpu {
+    pub fn detect() -> Self {
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        return RiceCpu(
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("bmi2")
+                && std::arch::is_x86_feature_detected!("lzcnt"),
+        );
+        #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+        RiceCpu(false)
     }
 }
 
@@ -743,7 +762,7 @@ mod tests {
                     b.read_bits(lead_bits);
                     let want_v = rice_oracle(&mut a, k, want);
                     let mut got = alloc::vec![0i32; want];
-                    let got_r = b.read_rice_signed_run(k, &mut got);
+                    let got_r = b.read_rice_signed_run(k, &mut got, RiceCpu::detect());
                     assert_eq!(
                         got_r.is_some(),
                         want_v.is_some(),

@@ -9,7 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
-use crate::bitio::BitReader;
+use crate::bitio::{BitReader, RiceCpu};
 use crate::crc::{crc16, crc8};
 use crate::prof::{self, Ctr, Stage};
 
@@ -923,8 +923,6 @@ fn undo_wide_side(ch_assign: u32, a: &mut [i32], b: &mut [i32], side: &[i64]) {
     }
 }
 
-/// Partitioned Rice residual: appends `bs - order` residuals to `out`
-/// (which already holds the warm-up samples).
 /// Partitioned Rice residual: fills `out[order..]` (warm-ups already in
 /// `out[..order]`).
 fn decode_residual(
@@ -949,6 +947,7 @@ fn decode_residual(
     if bs % n_part != 0 || psize < order {
         return Err(DecodeError::BadSubframe("partition geometry"));
     }
+    let cpu = RiceCpu::detect();
     let mut w = order;
     for part in 0..n_part {
         let cnt = if part == 0 { psize - order } else { psize };
@@ -966,7 +965,7 @@ fn decode_residual(
             }
             w += cnt;
         } else {
-            br.read_rice_signed_run(param, &mut out[w..w + cnt])
+            br.read_rice_signed_run(param, &mut out[w..w + cnt], cpu)
                 .ok_or(DecodeError::Truncated)?;
             w += cnt;
         }
