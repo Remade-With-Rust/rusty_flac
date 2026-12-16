@@ -506,16 +506,35 @@ fn write_interleaved<S: Sample>(
 ) {
     let total = bs * chans.len();
     out.reserve(total);
-    fill_interleaved(
-        chans,
-        bs,
-        ch_assign,
-        scale,
-        &mut out.spare_capacity_mut()[..total],
-    );
+    let dst = &mut out.spare_capacity_mut()[..total];
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports the feature the twin was compiled for.
+        unsafe { fill_interleaved_avx2(chans, bs, ch_assign, scale, dst) };
+    } else {
+        fill_interleaved(chans, bs, ch_assign, scale, dst);
+    }
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    fill_interleaved(chans, bs, ch_assign, scale, dst);
     // SAFETY: the `total` places after the old end were reserved and, by
     // `fill_interleaved`, each written.
     unsafe { out.set_len(out.len() + total) };
+}
+
+/// [`fill_interleaved`] compiled for AVX2: the same loops, eight lanes wide.
+///
+/// # Safety
+/// AVX2 must be available.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_interleaved_avx2<S: Sample>(
+    chans: &[Vec<i32>],
+    bs: usize,
+    ch_assign: u32,
+    scale: Scale,
+    dst: &mut [MaybeUninit<S>],
+) {
+    fill_interleaved(chans, bs, ch_assign, scale, dst);
 }
 
 /// The body of [`write_interleaved`]: writes every place of `dst`, which has
