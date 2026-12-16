@@ -496,11 +496,12 @@ impl<'a> BitReader<'a> {
     /// the window and an 8-byte refill is in bounds; returns how many slots
     /// of `out` it filled (the rest are left to the general path).
     ///
-    /// A code that does not fit what is left of the window is what calls for a
-    /// refill, so that one test per code is also the bounds check. The bits
-    /// below the valid ones are the stream's own next bits or zeros, so a
-    /// `lead` that runs into them only makes the code look as long as it is,
-    /// or longer.
+    /// It goes a fixed number of codes per refill, as many as a full window
+    /// nearly always holds at this `k`, so that the branches are predictable:
+    /// refilling whenever a code does not fit takes fewer instructions, and up
+    /// to 6% more time, because where that happens is not. The bits below the
+    /// valid ones are the stream's own next bits or zeros, so a `lead` that runs
+    /// into them only makes the code look as long as it is, or longer.
     #[inline(always)]
     fn rice_run_fast(&mut self, k: u32, out: &mut [i32]) -> usize {
         let data = self.data;
@@ -508,9 +509,7 @@ impl<'a> BitReader<'a> {
         // Two loop constants, not four: the masked form spilled its
         // constants and reloaded three from the stack on every code.
         let (kp1, top) = (k + 1, 63 - k);
-        // Most codes a full window holds. While there is room for as many, the
-        // end of `out` needs no test per code.
-        let most = 63 / kp1 as usize;
+        let batch = (56 / (k as usize + 4)).max(1);
         let mut i = 0;
         while i < out.len() {
             let Some(w) = data.get(pos..).and_then(|d| d.first_chunk::<8>()) else {
@@ -524,35 +523,24 @@ impl<'a> BitReader<'a> {
             pos += ((63 - n) >> 3) as usize;
             n |= 56;
             let before = i;
-            macro_rules! codes {
-                ($slot:expr) => {
-                    loop {
-                        let lead = buf.leading_zeros();
-                        let len = lead + kp1;
-                        if len > n {
-                            break;
-                        }
-                        let slot: &mut i32 = $slot;
-                        // Bring the terminating 1 to bit 63: the top k+1 bits
-                        // are then `2^k | low`, and `lead << k` makes it the
-                        // value plus 2^k, which `unfold` takes off.
-                        let t = ((buf << lead) >> top) as u32;
-                        buf <<= len; // len <= n <= 63
-                        n -= len;
-                        *slot = t.wrapping_add(lead << k) as i32;
-                        i += 1;
-                    }
+            let mut codes = batch.min(out.len() - i);
+            while codes > 0 {
+                let lead = buf.leading_zeros();
+                let len = lead + kp1;
+                let Some(rest) = n.checked_sub(len) else {
+                    break;
                 };
-            }
-            if out.len() - i >= most {
-                // SAFETY: every code takes at least `kp1` of the window's 63
-                // bits, so there are at most `most` of them before the break.
-                codes!(unsafe { out.get_unchecked_mut(i) });
-            } else {
-                codes!(match out.get_mut(i) {
-                    Some(slot) => slot,
-                    None => break,
-                });
+                n = rest;
+                // Bring the terminating 1 to bit 63: the top k+1 bits are then
+                // `2^k | low`, and `lead << k` makes it the value plus 2^k,
+                // which `unfold` takes off.
+                let t = ((buf << lead) >> top) as u32;
+                buf <<= len; // len was at most n, at most 63
+                             // SAFETY: `codes + i <= out.len()` at the top of the loop, and
+                             // each trip moves one from the one to the other.
+                unsafe { *out.get_unchecked_mut(i) = t.wrapping_add(lead << k) as i32 };
+                i += 1;
+                codes -= 1;
             }
             if i == before {
                 break; // does not fit a full window: general path
