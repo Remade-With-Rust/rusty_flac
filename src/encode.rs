@@ -1245,7 +1245,7 @@ fn rice_sums_into<W: SumWord>(res: &[i32], out: &mut [W]) {
             // SAFETY: guarded by the runtime AVX2 and POPCNT checks.
             unsafe {
                 if out.len() <= 17 {
-                    rice_sums_planes(res, out);
+                    rice_sums_planes(res, out.len() - 1, out);
                 } else {
                     rice_sums_planes_wide(res, out);
                 }
@@ -1387,16 +1387,13 @@ fn rice_stride(res: &[i32]) -> usize {
 /// a value for the whole row, where shifting each value by every `k` took 12.
 ///
 /// # Safety
-/// AVX2 and POPCNT must be available. `out` is zeroed, has at least one place, and every
-/// zigzagged value is below `2^(out.len() - 1)` and below 2^16.
+/// AVX2 and POPCNT must be available. `out` is zeroed, has a place for each of the `bits`, and every
+/// zigzagged value is below `2^bits`, with `bits <= 16`.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx2,popcnt")]
-unsafe fn rice_sums_planes<W: SumWord>(res: &[i32], out: &mut [W]) {
+unsafe fn rice_sums_planes<W: SumWord>(res: &[i32], bits: usize, out: &mut [W]) {
     use core::arch::x86_64::*;
-    debug_assert!(res
-        .iter()
-        .all(|&v| zigzag(v) >> (out.len() - 1).min(16) == 0));
-    let bits = out.len() - 1;
+    debug_assert!(bits <= 16 && res.iter().all(|&v| zigzag(v) >> bits == 0));
     let mut count = |block: &[i32; 32]| {
         let p = block.as_ptr() as *const __m256i;
         // Zigzagged, then packed to 16 bits (the order of the lanes does not
@@ -1622,8 +1619,10 @@ fn max_partition_order(bs: usize, p: usize) -> u32 {
 fn plan_partitions(res: &[i32], bs: usize, p: usize, scratch: &mut EncodeScratch) -> ResidualPlan {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: guarded by the runtime AVX2 check.
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("popcnt")
+        {
+            // SAFETY: guarded by the runtime AVX2 and POPCNT checks.
             return unsafe { plan_partitions_avx2(res, bs, p, scratch) };
         }
     }
@@ -1634,14 +1633,127 @@ fn plan_partitions(res: &[i32], bs: usize, p: usize, scratch: &mut EncodeScratch
 /// over the whole residual) ran at the SSE2 baseline, 15 instructions per 8
 /// samples, and the finest-level kernels now inline into it. Same body.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt")]
 unsafe fn plan_partitions_avx2(
     res: &[i32],
     bs: usize,
     p: usize,
     scratch: &mut EncodeScratch,
 ) -> ResidualPlan {
+    let bits = rice_stride(res) - 1;
+    if bits <= 16 && bits as u32 + (usize::BITS - bs.leading_zeros()) <= 31 {
+        return plan_rows16_avx2(res, bs, p, bits, &mut scratch.sums);
+    }
     plan_partitions_body(res, bs, p, scratch)
+}
+
+/// [`plan_rows`] for zigzagged values below 2^16: a row is the sums for k =
+/// 0..=15 in two vectors, so a partition's costs, their minimum and the first k
+/// that has it take a fixed two dozen instructions, and so does a merge with
+/// its neighbour a handful. (At k = 16 every sum is zero and the cost no less
+/// than at 15, so 16 never wins.)
+///
+/// # Safety
+/// AVX2 and POPCNT must be available. Every zigzagged value is below `2^bits`,
+/// `bits <= 16`, and `bs · 2^bits` is below 2^31, so a cost fits `u32`.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn plan_rows16_avx2(
+    res: &[i32],
+    bs: usize,
+    p: usize,
+    bits: usize,
+    sums: &mut Vec<u32>,
+) -> ResidualPlan {
+    use core::arch::x86_64::*;
+    const COLS: usize = 16;
+    let max_po = max_partition_order(bs, p);
+    let parts = 1usize << max_po;
+    regrow(sums, parts * COLS);
+    sums.resize(parts * COLS, 0);
+    // The first partition is shorter by the `p` warm-up samples.
+    let (first, rest) = res.split_at((bs >> max_po) - p);
+    let mut rows = sums.chunks_exact_mut(COLS);
+    rice_sums_planes(first, bits, rows.next().expect("a partition"));
+    for (row, part) in rows.zip(rest.chunks_exact(bs >> max_po)) {
+        rice_sums_planes(part, bits, row);
+    }
+
+    let per_k = [
+        _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 8),
+        _mm256_setr_epi32(9, 10, 11, 12, 13, 14, 15, 16),
+    ];
+    let load = |row: *const u32| {
+        let row = row as *const __m256i;
+        [_mm256_loadu_si256(row), _mm256_loadu_si256(row.add(1))]
+    };
+    let mut ks = [[0u32; 1 << MAX_PARTITION_ORDER]; 2];
+    let mut best = ResidualPlan {
+        method: 0,
+        partition_order: 0,
+        ks: Vec::with_capacity(parts),
+        bits: u64::MAX,
+    };
+    for po in (0..=max_po).rev() {
+        let n = 1usize << po;
+        // Rows `0..n` are within the `parts` rows of `sums`.
+        let sums = &mut sums[..n * COLS];
+        let cnt = bs >> po;
+        let params = |cnt: usize| {
+            let cnt = _mm256_set1_epi32(cnt as i32);
+            per_k.map(|k| _mm256_mullo_epi32(k, cnt))
+        };
+        let (all, mut param_cost) = (params(cnt), params(cnt - p));
+        let (mut bits0, mut bits1) = (0u64, 0u64);
+        for part in 0..n {
+            let row = load(sums.as_ptr().add(part * COLS));
+            let c0 = _mm256_add_epi32(row[0], param_cost[0]);
+            let c1 = _mm256_add_epi32(row[1], param_cost[1]);
+            param_cost = all;
+            let m = _mm256_min_epu32(c0, c1);
+            let m = _mm_min_epu32(_mm256_castsi256_si128(m), _mm256_extracti128_si256::<1>(m));
+            let m = _mm_min_epu32(m, _mm_shuffle_epi32::<0b01_00_11_10>(m));
+            let m = _mm_min_epu32(m, _mm_shuffle_epi32::<0b10_11_00_01>(m));
+            let least = _mm256_broadcastd_epi32(m);
+            let at = |c| _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(c, least)));
+            let k = (at(c0) | at(c1) << 8).trailing_zeros();
+            let cost = u64::from(_mm_cvtsi128_si32(m) as u32);
+            ks[1][part] = k;
+            bits1 += cost;
+            // Method 0 stops at k = 14.
+            let (k, cost) = if k as usize <= RICE_KMAX_M0 {
+                (k, cost)
+            } else {
+                let cnt = if part == 0 { cnt - p } else { cnt };
+                best_k_from_sums(&sums[part * COLS..][..COLS], cnt as u64, RICE_KMAX_M0)
+            };
+            ks[0][part] = k;
+            bits0 += cost;
+        }
+        // A parameter is 4 bits with method 0 and 5 with method 1.
+        bits0 += 4 * n as u64;
+        bits1 += 5 * n as u64;
+        let method = u32::from(bits1 < bits0);
+        let bits = bits0.min(bits1);
+        // `<=` from the finest level down: the lowest order wins a tie.
+        if bits <= best.bits {
+            best.method = method;
+            best.partition_order = po;
+            best.bits = bits;
+            best.ks.clear();
+            best.ks.extend_from_slice(&ks[method as usize][..n]);
+        }
+        // Row i = row 2i + row 2i + 1, for the next level; ascending, so a row
+        // is read before it is written.
+        for i in 0..n / 2 {
+            let pair = sums.as_mut_ptr().add(2 * i * COLS);
+            let (a, b) = (load(pair), load(pair.add(COLS)));
+            let to = sums.as_mut_ptr().add(i * COLS) as *mut __m256i;
+            _mm256_storeu_si256(to, _mm256_add_epi32(a[0], b[0]));
+            _mm256_storeu_si256(to.add(1), _mm256_add_epi32(a[1], b[1]));
+        }
+    }
+    best
 }
 
 #[inline(always)]
@@ -4565,6 +4677,64 @@ mod tests {
         assert!(stats.sub_wasted_bits > 0, "wasted-bits counter never fired");
     }
 
+    /// The vector planner against the generic one, plan for plan.
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    #[test]
+    fn plan_rows16_matches_generic() {
+        if !std::arch::is_x86_feature_detected!("avx2")
+            || !std::arch::is_x86_feature_detected!("popcnt")
+        {
+            return;
+        }
+        let mut x = 5u64;
+        for (bs, p) in [
+            (4096, 8),
+            (4096, 0),
+            (4608, 12),
+            (1152, 1),
+            (17, 2),
+            (192, 4),
+            (65520, 3),
+        ] {
+            for bits in 0..=16u32 {
+                if bits + (usize::BITS - usize::leading_zeros(bs)) > 31 {
+                    continue;
+                }
+                for shape in 0..3u32 {
+                    let mut res: Vec<i32> = (0..bs - p)
+                        .map(|i| {
+                            x = x.wrapping_mul(6364136223846793005).wrapping_add(7);
+                            // Level, ramped and bursty loudness.
+                            let loud = match shape {
+                                0 => bits,
+                                1 => bits * (i / 300 % 4) as u32 / 3,
+                                _ => bits >> (4 * u32::from(i / 64 % 5 != 0)),
+                            };
+                            zigzag_inv((x >> 32) as u32 & ((1u64 << loud) - 1) as u32)
+                        })
+                        .collect();
+                    // The top bit is in use.
+                    res[(bs - p) / 2] = zigzag_inv(((1u64 << bits) - 1) as u32);
+                    let mut scratch = EncodeScratch::default();
+                    let want = plan_partitions_body(&res, bs, p, &mut scratch);
+                    assert_eq!(rice_stride(&res), bits as usize + 1);
+                    let sums = &mut scratch.sums;
+                    let got = unsafe { plan_rows16_avx2(&res, bs, p, bits as usize, sums) };
+                    let at = format!("bs={bs} p={p} bits={bits} shape={shape}");
+                    assert_eq!(got.bits, want.bits, "{at}");
+                    assert_eq!(got.method, want.method, "{at}");
+                    assert_eq!(got.partition_order, want.partition_order, "{at}");
+                    assert_eq!(got.ks, want.ks, "{at}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    fn zigzag_inv(u: u32) -> i32 {
+        ((u >> 1) as i32) ^ -((u & 1) as i32)
+    }
+
     /// The AVX2 shifted-sum kernel is integer math — it must match the scalar
     /// twin EXACTLY on every length (including the empty/short tails).
     #[test]
@@ -4613,7 +4783,7 @@ mod tests {
                 assert_eq!(&full[..width], &fast[..], "wide n={n} bits={bits}");
                 if bits <= 16 {
                     fast.fill(0);
-                    unsafe { rice_sums_planes(&res, &mut fast) };
+                    unsafe { rice_sums_planes(&res, bits as usize, &mut fast) };
                     assert_eq!(&full[..width], &fast[..], "n={n} bits={bits}");
                 }
             }
