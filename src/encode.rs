@@ -2261,11 +2261,12 @@ fn quantize_lpc(lpc: &[f64], precision: u32) -> Option<(Vec<i32>, i32)> {
 /// LPC residual using the quantized coefficients — exact arithmetic the
 /// decoder inverts, so it round-trips losslessly.
 ///
-/// The AVX2 path runs the dot products in f64 FMA lanes: with |sample| < 2^25
-/// and 15-bit (sign included) coefficients every product is < 2^39 and every
-/// partial sum of ≤32 terms is < 2^44 — integers well inside f64's exact range, so
-/// FMA ordering cannot change a bit, and `floor(sum · 2^-shift)` equals the
-/// arithmetic shift (gated by `lpc_residual_avx2_matches_scalar`).
+/// The vector kernels sum in `i32` lanes, two taps to a `vpmaddwd`. Samples
+/// that fit `i16` go in whole when `Σ|c|` times their peak proves every partial
+/// sum does too. Anything wider is split into its low 12 bits and the rest,
+/// which are summed apart: with coefficients below 2^15, at most 12 of them and
+/// samples below 2^25 both sums stay below 2^31, and they combine exactly (see
+/// [`lpc_residual_split`]). Gated by `lpc_residual_avx2_matches_scalar`.
 fn lpc_residual(
     samples: &[i32],
     qlp: &[i32],
@@ -2275,57 +2276,54 @@ fn lpc_residual(
     pairs: &mut Vec<u32>,
 ) -> Vec<i32> {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if samples.len() > order + 8
+        && order <= LPC_MAX_ORDER
+        && std::arch::is_x86_feature_detected!("avx2")
     {
-        // Exactness: the vector path converts the prediction to i32 with
-        // `cvtpd_epi32`, which is exact only inside i32 (the scalar form and
-        // the decoder wrap). When the block bound `Σ|c|·2^25 >> shift < 2^31`
-        // proves every prediction is inside, the plain kernel runs. When it
-        // does not -- sharp predictors on high-rate audio fail it while their
-        // real predictions stay sample-sized -- the CHECKED kernel tests each
-        // vector of four and recomputes the rare one outside i32 the scalar
-        // way. Those blocks used to fall to the i64 scalar loop outright (11%
-        // of a 96 kHz encode). Two kernels rather than one checked one: the
-        // check measured +22 instructions a vector on blocks that need none.
-        if samples.len() > order + 8
-            && std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
-            let sum_abs: i64 = qlp[..order].iter().map(|&c| (c as i64).abs()).sum();
-            // Integer lanes when every partial sum provably fits i32 (the
-            // bound the scalar 32-bit path uses, from the block's own peak):
-            // eight samples a vector and one multiply-add per tap, where the
-            // f64 path converts and fuses four at a time. 16-bit content
-            // almost always qualifies.
-            if (sum_abs as u64) << (u32::BITS - peak.leading_zeros()) < 1u64 << 31 {
-                if peak < 1 << 15 && order <= LPC_MAX_ORDER {
-                    // SAFETY: AVX2 checked above; the samples are 16-bit values and
-                    // the i32 bound just proven.
-                    return unsafe { lpc_residual_pairs(samples, qlp, shift, order, pairs) };
-                }
-                // SAFETY: AVX2 checked above; the i32 bound just proven.
-                return unsafe { lpc_residual_avx2_i32(samples, qlp, shift, order) };
-            }
-            // SAFETY: guarded by the runtime AVX2+FMA check.
-            return unsafe {
-                if (sum_abs << 25) >> shift < (1i64 << 31) {
-                    lpc_residual_avx2::<false>(samples, qlp, shift, order)
-                } else {
-                    lpc_residual_avx2::<true>(samples, qlp, shift, order)
-                }
-            };
+        let sum_abs: u64 = qlp[..order].iter().map(|&c| c.unsigned_abs() as u64).sum();
+        let bits = u32::BITS - peak.leading_zeros();
+        if bits <= 15 && sum_abs << bits < 1 << 31 {
+            // SAFETY: AVX2 checked above, the bounds just proven.
+            return unsafe { lpc_residual_pairs(samples, qlp, shift, order, pairs) };
+        }
+        if bits <= 27 && sum_abs << bits.saturating_sub(SPLIT_BITS).max(SPLIT_BITS) < 1 << 31 {
+            // SAFETY: AVX2 checked above, the bounds just proven.
+            return unsafe { lpc_residual_split(samples, qlp, shift, order, pairs) };
         }
     }
     let _ = pairs; // only the vector kernels need it
     lpc_residual_scalar(samples, qlp, shift, order, peak)
 }
 
-/// [`lpc_residual_avx2_i32`] for samples that fit `i16`: one `vpmaddwd` takes
-/// two taps in each of eight lanes, over an array that holds every sample with
-/// the one before it. `pairs` is scratch.
+/// Tap pairs of the longest predictor.
+const TAP_PAIRS: usize = LPC_MAX_ORDER.div_ceil(2);
+
+/// Two neighbouring samples or coefficients as the `i16` halves of one word.
+#[inline(always)]
+fn halves(first: i32, second: i32) -> u32 {
+    (first as u32 & 0xffff) | (second as u32) << 16
+}
+
+/// The coefficients in pairs, one pair to a vector. The last of an odd order is
+/// paired with a zero, so what stands before the first sample does not matter.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2")]
+unsafe fn tap_pairs(qlp: &[i32]) -> [core::arch::x86_64::__m256i; TAP_PAIRS] {
+    use core::arch::x86_64::*;
+    let mut taps = [_mm256_setzero_si256(); TAP_PAIRS];
+    for (t, c) in taps.iter_mut().zip(qlp.chunks(2)) {
+        *t = _mm256_set1_epi32(halves(c[0], c.get(1).copied().unwrap_or(0)) as i32);
+    }
+    taps
+}
+
+/// The LPC residual for samples that fit `i16`: one `vpmaddwd` takes two taps in
+/// each of eight lanes, over an array that holds every sample with the one
+/// before it. `pairs` is scratch.
 ///
 /// # Safety
-/// AVX2 must be available, `order <= LPC_MAX_ORDER`, and the bound of
-/// [`lpc_residual_avx2_i32`] must hold with every |sample| below 2^15.
+/// AVX2 must be available, `order` in `1..=LPC_MAX_ORDER`, every |sample| below
+/// 2^15 and `Σ|c|` times their bound below 2^31.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx2")]
 unsafe fn lpc_residual_pairs(
@@ -2344,7 +2342,7 @@ unsafe fn lpc_residual_pairs(
     unsafe fn run<const T: usize>(
         x: &[i32],
         pairs: *const u32,
-        taps: &[__m256i; LPC_MAX_ORDER.div_ceil(2)],
+        taps: &[__m256i; TAP_PAIRS],
         shift: i32,
         order: usize,
         out: *mut i32,
@@ -2368,15 +2366,9 @@ unsafe fn lpc_residual_pairs(
 
     let n = samples.len();
     regrow(pairs, n);
-    let halves = |now: i32, before: i32| (now as u32 & 0xffff) | (before as u32) << 16;
-    // The last tap of an odd order is paired with a zero one, so what stands
-    // before the first sample does not matter.
     pairs.push(halves(samples[0], 0));
     pairs.extend(samples.windows(2).map(|w| halves(w[1], w[0])));
-    let mut taps = [_mm256_setzero_si256(); LPC_MAX_ORDER.div_ceil(2)];
-    for (t, c) in taps.iter_mut().zip(qlp[..order].chunks(2)) {
-        *t = _mm256_set1_epi32(halves(c[0], c.get(1).copied().unwrap_or(0)) as i32);
-    }
+    let taps = tap_pairs(&qlp[..order]);
     let mut res: Vec<i32> = Vec::with_capacity(n - order);
     let out = res.as_mut_ptr();
     let x = pairs.as_ptr();
@@ -2397,122 +2389,101 @@ unsafe fn lpc_residual_pairs(
     res
 }
 
-/// The LPC residual in eight i32 lanes, for blocks where
-/// `Σ|c| · 2^bits(peak) < 2^31` (checked by the caller): every partial sum is
-/// then exact in i32, so `mullo`/`add` equal the i64 arithmetic and the
-/// arithmetic shift is the decoder's `sum >> shift`.
+/// Where [`lpc_residual_split`] cuts a sample in two.
+const SPLIT_BITS: u32 = 12;
+
+/// The LPC residual for wider samples. With `s = hi · 2^12 + lo`, `0 <= lo <
+/// 2^12`, the prediction sum is `H · 2^12 + L` of the sums over the halves, and
+/// shifting it right by `n` gives `(H + (L >> 12)) >> (n - 12)` from 12 up and
+/// `(H << (12 - n)) + (L >> n)` below: the floor of the whole sum, modulo 2^32
+/// as the decoder takes it. `pairs` is scratch.
+///
+/// # Safety
+/// AVX2 must be available, `order` in `1..=LPC_MAX_ORDER`, every |sample| below
+/// 2^27 and `Σ|c|` times the bound of either half below 2^31.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx2")]
-unsafe fn lpc_residual_avx2_i32(
+unsafe fn lpc_residual_split(
     samples: &[i32],
     qlp: &[i32],
     shift: i32,
     order: usize,
+    pairs: &mut Vec<u32>,
 ) -> Vec<i32> {
     use core::arch::x86_64::*;
-    let n = samples.len();
-    let mut res: Vec<i32> = Vec::with_capacity(n - order);
-    let out = res.as_mut_ptr();
-    let mut coeffs = [_mm256_setzero_si256(); 32];
-    for j in 0..order {
-        coeffs[j] = _mm256_set1_epi32(qlp[j]);
-    }
-    let sh = _mm_cvtsi32_si128(shift);
-    let p = samples.as_ptr();
-    let mut i = order;
-    while i + 8 <= n {
-        let mut sum = _mm256_setzero_si256();
-        for (j, &c) in coeffs[..order].iter().enumerate() {
-            let x = _mm256_loadu_si256(p.add(i - 1 - j) as *const __m256i);
-            sum = _mm256_add_epi32(sum, _mm256_mullo_epi32(x, c));
-        }
-        let pred = _mm256_sra_epi32(sum, sh);
-        let s = _mm256_loadu_si256(p.add(i) as *const __m256i);
-        _mm256_storeu_si256(
-            out.add(i - order) as *mut __m256i,
-            _mm256_sub_epi32(s, pred),
-        );
-        i += 8;
-    }
-    for j in i..n {
-        let mut sum: i32 = 0;
-        for (k, &c) in qlp[..order].iter().enumerate() {
-            sum += c * *p.add(j - 1 - k);
-        }
-        *out.add(j - order) = (*p.add(j)).wrapping_sub(sum >> shift);
-    }
-    // SAFETY: slots 0..n - order were each written above.
-    res.set_len(n - order);
-    res
-}
 
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn lpc_residual_avx2<const CHECK: bool>(
-    samples: &[i32],
-    qlp: &[i32],
-    shift: i32,
-    order: usize,
-) -> Vec<i32> {
-    use core::arch::x86_64::*;
-    let n = samples.len();
-    let mut res: Vec<i32> = Vec::with_capacity(n - order);
-    // Every slot `0..n - order` is written exactly once below, straight into
-    // the reserved buffer (one 16-byte store per four), and the length is set
-    // at the end. `extend_from_slice` per four paid a capacity check and a
-    // copy through a stack array each time. The coefficient broadcasts are
-    // made once, not once per tap per vector.
-    let out = res.as_mut_ptr();
-    let mut coeffs = [_mm256_setzero_pd(); 32];
-    for j in 0..order {
-        coeffs[j] = _mm256_set1_pd(qlp[j] as f64);
-    }
-    let scale = _mm256_set1_pd(math::exp2(-(shift as f64))); // 2^-shift, exact
-    let hi = _mm256_set1_pd(i32::MAX as f64);
-    let lo = _mm256_set1_pd(i32::MIN as f64);
-    let p = samples.as_ptr();
-    let mut i = order;
-    while i + 4 <= n {
-        let mut sum = _mm256_setzero_pd();
-        for (j, &c) in coeffs[..order].iter().enumerate() {
-            let x = _mm256_cvtepi32_pd(_mm_loadu_si128(p.add(i - 1 - j) as *const __m128i));
-            sum = _mm256_fmadd_pd(x, c, sum);
-        }
-        // pred = floor(sum / 2^shift) == sum >> shift (arithmetic).
-        let pred = _mm256_floor_pd(_mm256_mul_pd(sum, scale));
-        // `cvtpd_epi32` is exact for an integral pred inside i32; outside it
-        // the scalar form wraps where the conversion would not, so those four
-        // go the scalar way (the decoder's arithmetic).
-        if CHECK
-            && _mm256_movemask_pd(_mm256_or_pd(
-                _mm256_cmp_pd::<_CMP_GT_OQ>(pred, hi),
-                _mm256_cmp_pd::<_CMP_LT_OQ>(pred, lo),
-            )) != 0
-        {
-            for j in i..i + 4 {
-                let mut sum: i64 = 0;
-                for (k, &c) in qlp[..order].iter().enumerate() {
-                    sum += c as i64 * *p.add(j - 1 - k) as i64;
-                }
-                *out.add(j - order) = (*p.add(j)).wrapping_sub((sum >> shift) as i32);
+    /// As `run` in [`lpc_residual_pairs`], over the pairs of low and of high
+    /// halves.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn run<const T: usize, const SHORT: bool>(
+        x: &[i32],
+        (low, high): (*const u32, *const u32),
+        taps: &[__m256i; TAP_PAIRS],
+        shift: u32,
+        order: usize,
+        out: *mut i32,
+    ) -> usize {
+        let taps: &[__m256i; T] = taps[..T].try_into().expect("T pairs");
+        let rest = _mm_cvtsi32_si128(shift.abs_diff(SPLIT_BITS) as i32);
+        let shift = _mm_cvtsi32_si128(shift as i32);
+        let mut i = order;
+        while i + 8 <= x.len() {
+            let mut l = _mm256_setzero_si256();
+            let mut h = _mm256_setzero_si256();
+            for (t, &c) in taps.iter().enumerate() {
+                let at = i - 1 - 2 * t;
+                let x = _mm256_loadu_si256(low.add(at) as *const __m256i);
+                l = _mm256_add_epi32(l, _mm256_madd_epi16(x, c));
+                let x = _mm256_loadu_si256(high.add(at) as *const __m256i);
+                h = _mm256_add_epi32(h, _mm256_madd_epi16(x, c));
             }
-            i += 4;
-            continue;
+            let p = if SHORT {
+                _mm256_add_epi32(_mm256_sll_epi32(h, rest), _mm256_sra_epi32(l, shift))
+            } else {
+                let l = _mm256_srai_epi32::<{ SPLIT_BITS as i32 }>(l);
+                _mm256_sra_epi32(_mm256_add_epi32(h, l), rest)
+            };
+            let x = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
+            _mm256_storeu_si256(out.add(i - order) as *mut __m256i, _mm256_sub_epi32(x, p));
+            i += 8;
         }
-        let predi = _mm256_cvtpd_epi32(pred); // exact: integral and inside i32
-        let s = _mm_loadu_si128(p.add(i) as *const __m128i);
-        _mm_storeu_si128(out.add(i - order) as *mut __m128i, _mm_sub_epi32(s, predi));
-        i += 4;
+        i
     }
-    for j in i..n {
-        let mut sum: i64 = 0;
-        for (k, &c) in qlp[..order].iter().enumerate() {
-            sum += c as i64 * *p.add(j - 1 - k) as i64;
-        }
-        *out.add(j - order) = (*p.add(j)).wrapping_sub((sum >> shift) as i32);
+
+    let n = samples.len();
+    let low = |s: i32| s & ((1 << SPLIT_BITS) - 1);
+    let high = |s: i32| s >> SPLIT_BITS;
+    regrow(pairs, 2 * n);
+    pairs.push(halves(low(samples[0]), 0));
+    pairs.extend(samples.windows(2).map(|w| halves(low(w[1]), low(w[0]))));
+    pairs.push(halves(high(samples[0]), 0));
+    pairs.extend(samples.windows(2).map(|w| halves(high(w[1]), high(w[0]))));
+    let taps = tap_pairs(&qlp[..order]);
+    let mut res: Vec<i32> = Vec::with_capacity(n - order);
+    let out = res.as_mut_ptr();
+    let x = (pairs.as_ptr(), pairs.as_ptr().add(n));
+    let bits = shift as u32;
+    macro_rules! run {
+        ($($t:literal)+) => {
+            match (order.div_ceil(2), bits < SPLIT_BITS) {
+                $(
+                    ($t, false) => run::<$t, false>(samples, x, &taps, bits, order, out),
+                    ($t, true) => run::<$t, true>(samples, x, &taps, bits, order, out),
+                )+
+                _ => unreachable!("order is at most LPC_MAX_ORDER"),
+            }
+        };
     }
-    // SAFETY: slots 0..n - order were each written above.
-    res.set_len(n - order);
+    let done = run!(1 2 3 4 5 6);
+    // SAFETY: `order..done` were written just now.
+    res.set_len(done - order);
+    for i in done..n {
+        let sum: i64 = (0..order)
+            .map(|j| qlp[j] as i64 * samples[i - 1 - j] as i64)
+            .sum();
+        res.push(samples[i].wrapping_sub((sum >> shift) as i32));
+    }
     res
 }
 
@@ -4924,92 +4895,62 @@ mod tests {
     #[test]
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     fn lpc_residual_avx2_matches_scalar() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma"))
-        {
+        if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
         let mut x = 23u64;
-        let mut i32_checked = 0usize;
-        let samples: Vec<i32> = (0..5000)
-            .map(|i| {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(13);
-                ((i as f64 * 0.07).sin() * 3_000_000.0) as i32 + ((x >> 40) & 0xFFF) as i32
-            })
-            .collect();
-        for order in [1usize, 2, 4, 8, 12] {
-            let qlp: Vec<i32> = (0..order)
-                .map(|j| ((x >> (j * 3)) & 0xFFF) as i32 - 2048)
-                .collect();
-            for shift in [11i32, 14] {
-                let peak = samples.iter().fold(0, |a: u32, &s| a | s.unsigned_abs());
-                let a = lpc_residual_scalar(&samples, &qlp, shift, order, peak);
-                let b = unsafe { lpc_residual_avx2::<false>(&samples, &qlp, shift, order) };
-                let c = unsafe { lpc_residual_avx2::<true>(&samples, &qlp, shift, order) };
-                assert_eq!(a, c, "checked order={order} shift={shift}");
-                let sum_abs: u64 = qlp.iter().map(|&c| c.unsigned_abs() as u64).sum();
-                if sum_abs << (32 - peak.leading_zeros()) < 1u64 << 31 {
-                    let d = unsafe { lpc_residual_avx2_i32(&samples, &qlp, shift, order) };
-                    assert_eq!(a, d, "i32 order={order} shift={shift}");
-                    i32_checked += 1;
+        let mut rnd = move |m: i64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(13);
+            ((x >> 20) as i64 % (2 * m + 1)) - m
+        };
+        let mut pairs = Vec::new();
+        let (mut whole, mut split, mut outside) = (0u32, 0u32, 0u32);
+        for order in 1..=LPC_MAX_ORDER {
+            // Up to a 24-bit side channel, its extremes included.
+            for bits in [1u32, 8, 15, 16, 17, 24, 25] {
+                let top = (1i64 << bits) - 1;
+                for cmax in [40i64, 900, 16383] {
+                    let n = 100 + order;
+                    let s: Vec<i32> = (0..n)
+                        .map(|i| match i % 9 {
+                            3 => top as i32,
+                            4 => -top as i32,
+                            _ => rnd(top) as i32,
+                        })
+                        .collect();
+                    let q: Vec<i32> = (0..order)
+                        .map(|j| if j % 4 == 1 { -cmax } else { rnd(cmax) } as i32)
+                        .collect();
+                    let peak = s.iter().fold(0, |a: u32, &v| a | v.unsigned_abs());
+                    let sum_abs: u64 = q.iter().map(|&c| c.unsigned_abs() as u64).sum();
+                    for shift in [0i32, 1, 9, 11, 12, 13, 15] {
+                        // Wrapping, as the decoder adds it back.
+                        let want: Vec<i32> = (order..n)
+                            .map(|i| {
+                                let sum: i64 =
+                                    (0..order).map(|j| q[j] as i64 * s[i - 1 - j] as i64).sum();
+                                outside += u32::from(i32::try_from(sum >> shift).is_err());
+                                s[i].wrapping_sub((sum >> shift) as i32)
+                            })
+                            .collect();
+                        let at = format!("order={order} bits={bits} cmax={cmax} shift={shift}");
+                        let got = unsafe { lpc_residual_split(&s, &q, shift, order, &mut pairs) };
+                        assert_eq!(got, want, "split {at}");
+                        split += 1;
+                        if bits <= 15 && sum_abs << bits < 1 << 31 {
+                            let got =
+                                unsafe { lpc_residual_pairs(&s, &q, shift, order, &mut pairs) };
+                            assert_eq!(got, want, "whole {at}");
+                            whole += 1;
+                        }
+                        let got = lpc_residual(&s, &q, shift, order, peak, &mut pairs);
+                        assert_eq!(got, want, "dispatch {at}");
+                    }
                 }
-                assert_eq!(a, b, "order={order} shift={shift}");
             }
         }
-        // Predictions OUTSIDE i32: full-scale 25-bit samples (a 24-bit side
-        // channel) against large 15-bit coefficients and a small shift, so
-        // some vectors overflow i32 and take the per-vector scalar fallback
-        // (the scalar form wraps; the conversion would saturate).
-        let wide: Vec<i32> = (0..3000)
-            .map(|i| {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(13);
-                let v = ((i as f64 * 0.013).sin() * 16_000_000.0) as i32;
-                if (x >> 33) & 7 == 0 {
-                    -v
-                } else {
-                    v
-                }
-            })
-            .collect();
-        // The i32-lane kernel on 16-bit-scale content, where its bound holds.
-        let small: Vec<i32> = samples.iter().map(|&v| v >> 7).collect();
-        let speak = small.iter().fold(0, |a: u32, &v| a | v.unsigned_abs());
-        for order in [1usize, 2, 3, 4, 7, 8, 12] {
-            let qlp: Vec<i32> = (0..order)
-                .map(|j| ((x >> (j * 3)) & 0x3FF) as i32 - 512)
-                .collect();
-            for shift in [0i32, 9, 12] {
-                let sum_abs: u64 = qlp.iter().map(|&c| c.unsigned_abs() as u64).sum();
-                assert!(
-                    sum_abs << (32 - speak.leading_zeros()) < 1u64 << 31,
-                    "test setup"
-                );
-                let a = lpc_residual_scalar(&small, &qlp, shift, order, speak);
-                let d = unsafe { lpc_residual_avx2_i32(&small, &qlp, shift, order) };
-                assert_eq!(a, d, "i32 order={order} shift={shift}");
-                i32_checked += 1;
-            }
-        }
-        assert!(i32_checked > 0);
-        let mut overflowed = false;
-        for order in [2usize, 7, 12] {
-            let qlp: Vec<i32> = (0..order)
-                .map(|j| if j % 2 == 0 { 16383 } else { -9000 })
-                .collect();
-            for shift in [0i32, 3, 9] {
-                let peak = wide.iter().fold(0, |a: u32, &s| a | s.unsigned_abs());
-                let a = lpc_residual_scalar(&wide, &qlp, shift, order, peak);
-                let b = unsafe { lpc_residual_avx2::<true>(&wide, &qlp, shift, order) };
-                assert_eq!(a, b, "wide order={order} shift={shift}");
-                overflowed |= (order..wide.len()).any(|i| {
-                    let s: i64 = (0..order)
-                        .map(|k| qlp[k] as i64 * wide[i - 1 - k] as i64)
-                        .sum();
-                    (s >> shift) != ((s >> shift) as i32) as i64
-                });
-            }
-        }
-        assert!(overflowed, "test setup: no prediction left i32");
+        assert!(whole > 300 && split > 1000, "{whole} {split}");
+        assert!(outside > 0, "no prediction left i32");
     }
 
     /// The warm-started search equals the ascending scan on real shifted
