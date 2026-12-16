@@ -373,6 +373,33 @@ impl<'a> BitReader<'a> {
         Some(((v << shift) as i32) >> shift)
     }
 
+    /// Fill `out` with `n`-bit two's-complement values (n in 1..=32): as
+    /// [`Self::read_signed`] for each, but their places in the stream are known
+    /// beforehand, so each is loaded from its own and none waits for the last.
+    pub fn read_signed_run(&mut self, n: u32, out: &mut [i32]) -> Option<()> {
+        debug_assert!((1..=32).contains(&n));
+        let start = 8 * self.pos - self.nbits as usize;
+        // Values with a whole word from their first byte on.
+        let words = self.data.len().saturating_sub(7);
+        let near = (8 * words).saturating_sub(start).div_ceil(n as usize);
+        let (fast, rest) = out.split_at_mut(near.min(out.len()));
+        let mut bit = start;
+        for slot in fast.iter_mut() {
+            let w = self.data.get(bit / 8..)?.first_chunk::<8>()?;
+            let w = u64::from_be_bytes(*w) << (bit % 8);
+            *slot = (w as i64 >> (64 - n)) as i32;
+            bit += n as usize;
+        }
+        // Back to the window, from the byte that holds the next bit.
+        self.pos = bit / 8;
+        (self.bitbuf, self.nbits) = (0, 0);
+        self.read_bits((bit % 8) as u32)?;
+        for slot in rest {
+            *slot = self.read_signed(n)?;
+        }
+        Some(())
+    }
+
     /// Read an `n`-bit two's-complement signed value for `n` up to 64 (a
     /// 32-bit stream's side channel is 33 bits wide).
     pub fn read_signed_wide(&mut self, n: u32) -> Option<i64> {
@@ -695,6 +722,38 @@ mod tests {
         assert_eq!(br.read_unary(), Some(40));
         assert_eq!(br.read_bits(9), Some(0x155));
         assert_eq!(br.read_signed(17), Some(-1));
+    }
+
+    #[test]
+    fn signed_run_matches_single_reads() {
+        let mut x = 99u64;
+        let data: Vec<u8> = (0..700)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(3);
+                (x >> 50) as u8
+            })
+            .collect();
+        for n in 1..=32u32 {
+            for lead in [0u32, 1, 7, 8, 13, 32] {
+                // Up to the last whole value, and past it.
+                let fit = (8 * data.len() as u32 - lead) / n;
+                for len in [0, 1, 5, 100.min(fit), fit - 1, fit, fit + 1] {
+                    let (mut a, mut b) = (BitReader::new(&data), BitReader::new(&data));
+                    assert_eq!(a.read_bits(lead), b.read_bits(lead));
+                    let want: Option<Vec<i32>> = (0..len).map(|_| a.read_signed(n)).collect();
+                    let mut got = vec![0; len as usize];
+                    let ok = b.read_signed_run(n, &mut got);
+                    assert_eq!(ok.map(|()| got), want, "n={n} lead={lead} len={len}");
+                    if want.is_some() {
+                        assert_eq!(
+                            a.read_bits(3),
+                            b.read_bits(3),
+                            "n={n} lead={lead} len={len}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

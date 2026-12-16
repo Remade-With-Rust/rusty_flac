@@ -722,9 +722,8 @@ fn decode_subframe(
             drop(hdr_scope);
             let _s = prof::scope(Stage::Misc);
             prof::count(Ctr::Verbatim, 1);
-            for slot in out.iter_mut() {
-                *slot = br.read_signed(ebps).ok_or(DecodeError::Truncated)?;
-            }
+            br.read_signed_run(ebps, out)
+                .ok_or(DecodeError::Truncated)?;
         }
         0b001000..=0b001100 => {
             let order = (ty & 0x07) as usize;
@@ -957,9 +956,8 @@ fn decode_residual(
             prof::count(Ctr::EscapePartitions, 1);
             let raw = br.read_bits(5).ok_or(DecodeError::Truncated)?;
             if raw > 0 {
-                for slot in &mut out[w..w + cnt] {
-                    *slot = br.read_signed(raw).ok_or(DecodeError::Truncated)?;
-                }
+                br.read_signed_run(raw, &mut out[w..w + cnt])
+                    .ok_or(DecodeError::Truncated)?;
             } else {
                 out[w..w + cnt].fill(0);
             }
