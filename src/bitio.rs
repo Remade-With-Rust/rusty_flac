@@ -456,21 +456,23 @@ impl<'a> BitReader<'a> {
     pub fn read_rice_signed_run(&mut self, k: u32, out: &mut [i32]) -> Option<()> {
         debug_assert!(k <= 30);
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("bmi2")
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi2")
             && std::arch::is_x86_feature_detected!("lzcnt")
         {
             // SAFETY: the CPU supports the features the twin was compiled for.
-            return unsafe { self.rice_run_bmi2(k, out) };
+            return unsafe { self.rice_run_avx2(k, out) };
         }
         self.rice_run(k, out)
     }
 
-    /// [`BitReader::read_rice_signed_run`] compiled for BMI2 + LZCNT: a
+    /// [`BitReader::read_rice_signed_run`] compiled for AVX2, BMI2 and LZCNT: a
     /// one-instruction `leading_zeros` and flag-free variable shifts, which
-    /// is the whole per-code dependency chain. Same body, same output.
+    /// is the whole per-code dependency chain, and the sign step eight at a
+    /// time. Same body, same output.
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    #[target_feature(enable = "bmi1,bmi2,lzcnt")]
-    unsafe fn rice_run_bmi2(&mut self, k: u32, out: &mut [i32]) -> Option<()> {
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    unsafe fn rice_run_avx2(&mut self, k: u32, out: &mut [i32]) -> Option<()> {
         self.rice_run(k, out)
     }
 
@@ -493,6 +495,12 @@ impl<'a> BitReader<'a> {
     /// The register-resident inner loop. Decodes codes while each one fits
     /// the window and an 8-byte refill is in bounds; returns how many slots
     /// of `out` it filled (the rest are left to the general path).
+    ///
+    /// A code that does not fit what is left of the window is what calls for a
+    /// refill, so that one test per code is also the bounds check. The bits
+    /// below the valid ones are the stream's own next bits or zeros, so a
+    /// `lead` that runs into them only makes the code look as long as it is,
+    /// or longer.
     #[inline(always)]
     fn rice_run_fast(&mut self, k: u32, out: &mut [i32]) -> usize {
         let data = self.data;
@@ -500,47 +508,71 @@ impl<'a> BitReader<'a> {
         // Two loop constants, not four: the masked form spilled its
         // constants and reloaded three from the stack on every code.
         let (kp1, top) = (k + 1, 63 - k);
-        // For small k (16-bit material), refill only when a code with a
-        // quotient of up to 4 might not fit; a longer one (rare: the
-        // parameter is chosen so most quotients are 0..2) breaks to the
-        // general path, which refills. Refilling earlier, below k + 13 as
-        // before, spent a refill on codes that fit anyway: k + 5 counts 0.7%
-        // fewer decode instructions and times no slower. Larger k keeps 32.
-        let refill_below = if k <= 12 { k + 5 } else { 32 };
+        // Most codes a full window holds. While there is room for as many, the
+        // end of `out` needs no test per code.
+        let most = 63 / kp1 as usize;
         let mut i = 0;
         while i < out.len() {
-            if n < refill_below {
-                // Splice the next big-endian word under the valid bits. The
-                // bits it ORs in below the window are the stream's own next
-                // bits, so a later refill ORs identical values (idempotent).
-                let Some(w) = data.get(pos..pos + 8) else {
-                    break;
+            let Some(w) = data.get(pos..pos + 8) else {
+                break;
+            };
+            // Splice the next big-endian word under the valid bits. The bits
+            // it ORs in below the window are the stream's own next bits, so a
+            // later refill ORs identical values (idempotent).
+            buf |= u64::from_be_bytes(w.try_into().unwrap()) >> n;
+            let take = (63 - n) >> 3;
+            pos += take as usize;
+            n += take << 3;
+            let before = i;
+            macro_rules! codes {
+                ($slot:expr) => {
+                    loop {
+                        let lead = buf.leading_zeros();
+                        let len = lead + kp1;
+                        if len > n {
+                            break;
+                        }
+                        let slot: &mut i32 = $slot;
+                        // Bring the terminating 1 to bit 63: the top k+1 bits
+                        // are then `2^k | low`, and `lead << k` makes it the
+                        // value plus 2^k, which `unfold` takes off.
+                        let t = ((buf << lead) >> top) as u32;
+                        buf <<= len; // len <= n <= 63
+                        n -= len;
+                        *slot = t.wrapping_add(lead << k) as i32;
+                        i += 1;
+                    }
                 };
-                buf |= u64::from_be_bytes(w.try_into().unwrap()) >> n;
-                let take = (63 - n) >> 3;
-                pos += take as usize;
-                n += take << 3;
             }
-            let lead = buf.leading_zeros();
-            let len = lead + kp1;
-            if len > n {
-                break; // long quotient (or a zero window): general path
+            if out.len() - i >= most {
+                // SAFETY: every code takes at least `kp1` of the window's 63
+                // bits, so there are at most `most` of them before the break.
+                codes!(unsafe { out.get_unchecked_mut(i) });
+            } else {
+                codes!(match out.get_mut(i) {
+                    Some(slot) => slot,
+                    None => break,
+                });
             }
-            // Bring the terminating 1 to bit 63: the top k+1 bits are then
-            // `t = 2^k | low`, so the value `(lead << k) | low` is
-            // `t + ((lead - 1) << k)` -- no mask (wrapping covers lead 0).
-            let t = ((buf << lead) >> top) as u32;
-            buf <<= len; // len <= n <= 63
-            n -= len;
-            let u = t.wrapping_add(lead.wrapping_sub(1) << k);
-            // Un-zigzag: the low bit, smeared, flips the halved value.
-            out[i] = (((u << 31) as i32) >> 31) ^ (u >> 1) as i32;
-            i += 1;
+            if i == before {
+                break; // does not fit a full window: general path
+            }
         }
         self.pos = pos;
         self.bitbuf = buf;
         self.nbits = n;
+        unfold(&mut out[..i], k);
         i
+    }
+}
+
+/// Turn the `value + 2^k` that the fast loop stores into signed residuals.
+/// Apart from it because here it is one vector operation for several codes.
+#[inline(always)]
+fn unfold(out: &mut [i32], k: u32) {
+    for v in out {
+        let u = (*v as u32).wrapping_sub(1 << k);
+        *v = (u >> 1) as i32 ^ -((u & 1) as i32);
     }
 }
 
