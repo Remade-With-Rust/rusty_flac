@@ -2266,7 +2266,14 @@ fn quantize_lpc(lpc: &[f64], precision: u32) -> Option<(Vec<i32>, i32)> {
 /// partial sum of ≤32 terms is < 2^44 — integers well inside f64's exact range, so
 /// FMA ordering cannot change a bit, and `floor(sum · 2^-shift)` equals the
 /// arithmetic shift (gated by `lpc_residual_avx2_matches_scalar`).
-fn lpc_residual(samples: &[i32], qlp: &[i32], shift: i32, order: usize, peak: u32) -> Vec<i32> {
+fn lpc_residual(
+    samples: &[i32],
+    qlp: &[i32],
+    shift: i32,
+    order: usize,
+    peak: u32,
+    pairs: &mut Vec<u32>,
+) -> Vec<i32> {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
         // Exactness: the vector path converts the prediction to i32 with
@@ -2290,6 +2297,11 @@ fn lpc_residual(samples: &[i32], qlp: &[i32], shift: i32, order: usize, peak: u3
             // f64 path converts and fuses four at a time. 16-bit content
             // almost always qualifies.
             if (sum_abs as u64) << (u32::BITS - peak.leading_zeros()) < 1u64 << 31 {
+                if peak < 1 << 15 && order <= LPC_MAX_ORDER {
+                    // SAFETY: AVX2 checked above; the samples are 16-bit values and
+                    // the i32 bound just proven.
+                    return unsafe { lpc_residual_pairs(samples, qlp, shift, order, pairs) };
+                }
                 // SAFETY: AVX2 checked above; the i32 bound just proven.
                 return unsafe { lpc_residual_avx2_i32(samples, qlp, shift, order) };
             }
@@ -2303,7 +2315,86 @@ fn lpc_residual(samples: &[i32], qlp: &[i32], shift: i32, order: usize, peak: u3
             };
         }
     }
+    let _ = pairs; // only the vector kernels need it
     lpc_residual_scalar(samples, qlp, shift, order, peak)
+}
+
+/// [`lpc_residual_avx2_i32`] for samples that fit `i16`: one `vpmaddwd` takes
+/// two taps in each of eight lanes, over an array that holds every sample with
+/// the one before it. `pairs` is scratch.
+///
+/// # Safety
+/// AVX2 must be available, `order <= LPC_MAX_ORDER`, and the bound of
+/// [`lpc_residual_avx2_i32`] must hold with every |sample| below 2^15.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2")]
+unsafe fn lpc_residual_pairs(
+    samples: &[i32],
+    qlp: &[i32],
+    shift: i32,
+    order: usize,
+    pairs: &mut Vec<u32>,
+) -> Vec<i32> {
+    use core::arch::x86_64::*;
+
+    /// `out[i] = x[i] - (Σ c·x >> shift)` for `i` in `order..`, whole vectors
+    /// only; returns where it stopped. `T` pairs of taps.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn run<const T: usize>(
+        x: &[i32],
+        pairs: *const u32,
+        taps: &[__m256i; LPC_MAX_ORDER.div_ceil(2)],
+        shift: i32,
+        order: usize,
+        out: *mut i32,
+    ) -> usize {
+        let taps: &[__m256i; T] = taps[..T].try_into().expect("T pairs");
+        let shift = _mm_cvtsi32_si128(shift);
+        let mut i = order;
+        while i + 8 <= x.len() {
+            let mut sum = _mm256_setzero_si256();
+            for (t, &c) in taps.iter().enumerate() {
+                let x = _mm256_loadu_si256(pairs.add(i - 1 - 2 * t) as *const __m256i);
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(x, c));
+            }
+            let x = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
+            let r = _mm256_sub_epi32(x, _mm256_sra_epi32(sum, shift));
+            _mm256_storeu_si256(out.add(i - order) as *mut __m256i, r);
+            i += 8;
+        }
+        i
+    }
+
+    let n = samples.len();
+    regrow(pairs, n);
+    let halves = |now: i32, before: i32| (now as u32 & 0xffff) | (before as u32) << 16;
+    // The last tap of an odd order is paired with a zero one, so what stands
+    // before the first sample does not matter.
+    pairs.push(halves(samples[0], 0));
+    pairs.extend(samples.windows(2).map(|w| halves(w[1], w[0])));
+    let mut taps = [_mm256_setzero_si256(); LPC_MAX_ORDER.div_ceil(2)];
+    for (t, c) in taps.iter_mut().zip(qlp[..order].chunks(2)) {
+        *t = _mm256_set1_epi32(halves(c[0], c.get(1).copied().unwrap_or(0)) as i32);
+    }
+    let mut res: Vec<i32> = Vec::with_capacity(n - order);
+    let out = res.as_mut_ptr();
+    let x = pairs.as_ptr();
+    let done = match order.div_ceil(2) {
+        1 => run::<1>(samples, x, &taps, shift, order, out),
+        2 => run::<2>(samples, x, &taps, shift, order, out),
+        3 => run::<3>(samples, x, &taps, shift, order, out),
+        4 => run::<4>(samples, x, &taps, shift, order, out),
+        5 => run::<5>(samples, x, &taps, shift, order, out),
+        _ => run::<6>(samples, x, &taps, shift, order, out),
+    };
+    // SAFETY: `order..done` were written just now.
+    res.set_len(done - order);
+    for i in done..n {
+        let sum: i32 = (0..order).map(|j| qlp[j] * samples[i - 1 - j]).sum();
+        res.push(samples[i] - (sum >> shift));
+    }
+    res
 }
 
 /// The LPC residual in eight i32 lanes, for blocks where
@@ -2661,7 +2752,7 @@ fn realize_lpc(
         stats.lpc_quantize_failed += 1;
         return None;
     };
-    let res = lpc_residual(samples, &qlp, shift, order, est.peak);
+    let res = lpc_residual(samples, &qlp, shift, order, est.peak, &mut scratch.sums);
     let plan = plan_partitions(&res, n, order, scratch);
     // hdr(8) + warm-up + precision(4) + shift(5) + coeffs + residual hdr(6) + body.
     let bits =
