@@ -2105,24 +2105,22 @@ fn autocorr_int_scalar(w: &[u64], out: &mut [i64]) {
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx2")]
 unsafe fn autocorr_int_avx2(w: &[u64], out: &mut [i64]) {
-    // Lags in groups of up to eight: each group loads `x[i]` once for all of
-    // its lags, and eight accumulators plus the shared load fit the sixteen
-    // ymm registers. Groups of four split level 5's nine lags 4+4+1, the last
-    // group reloading every sample for one multiply-add; now 8+1, and level
-    // 8's thirteen 8+5 instead of 4+4+4+1.
+    // Lags in groups of up to thirteen: each group loads `x[i]` once for all of
+    // its lags, and thirteen accumulators, that load and one product are the
+    // most that fit the sixteen ymm registers. So the nine lags of level 5 and
+    // the thirteen of level 8 are one pass over the samples each.
     let mut lag0 = 0;
     while lag0 < out.len() {
-        let k = (out.len() - lag0).min(8);
-        match k {
-            1 => lag_group::<1>(w, lag0, out),
-            2 => lag_group::<2>(w, lag0, out),
-            3 => lag_group::<3>(w, lag0, out),
-            4 => lag_group::<4>(w, lag0, out),
-            5 => lag_group::<5>(w, lag0, out),
-            6 => lag_group::<6>(w, lag0, out),
-            7 => lag_group::<7>(w, lag0, out),
-            _ => lag_group::<8>(w, lag0, out),
+        let k = (out.len() - lag0).min(13);
+        macro_rules! group {
+            ($($k:literal)+) => {
+                match k {
+                    $($k => lag_group::<$k>(w, lag0, out),)+
+                    _ => unreachable!("at most 13 lags"),
+                }
+            };
         }
+        group!(1 2 3 4 5 6 7 8 9 10 11 12 13);
         lag0 += k;
     }
 }
@@ -2136,22 +2134,38 @@ unsafe fn lag_group<const K: usize>(w: &[u64], lag0: usize, out: &mut [i64]) {
     let n = w.len();
     let p = w.as_ptr();
     let m = n - (lag0 + K - 1);
-    let chunks = m / 4;
     let mut acc = [_mm256_setzero_si256(); K];
-    for c in 0..chunks {
-        let i = c * 4;
-        let y = _mm256_loadu_si256(p.add(i) as *const __m256i);
-        for (j, a) in acc.iter_mut().enumerate() {
-            let x = _mm256_loadu_si256(p.add(lag0 + j + i) as *const __m256i);
-            *a = _mm256_add_epi64(*a, _mm256_mul_epi32(x, y));
+    // A macro, not a closure, which stayed out of line for the widest groups
+    // with the sums in memory.
+    macro_rules! step {
+        ($at:expr) => {
+            let at = $at;
+            let y = _mm256_loadu_si256(at as *const __m256i);
+            for (j, a) in acc.iter_mut().enumerate() {
+                let x = _mm256_loadu_si256(at.add(lag0 + j) as *const __m256i);
+                *a = _mm256_add_epi64(*a, _mm256_mul_epi32(x, y));
+            }
+        };
+    }
+    let mut done = 0;
+    // Two vectors a trip halve the loop's own share, but need the registers.
+    if K <= 10 {
+        while done + 8 <= m {
+            step!(p.add(done));
+            step!(p.add(done + 4));
+            done += 8;
         }
+    }
+    while done + 4 <= m {
+        step!(p.add(done));
+        done += 4;
     }
     for (j, a) in acc.iter().enumerate() {
         let lag = lag0 + j;
         let mut lanes = [0i64; 4];
         _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, *a);
         let mut sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
-        for i in chunks * 4..n - lag {
+        for i in done..n - lag {
             sum += (w[lag + i] as i32 as i64) * (w[i] as i32 as i64);
         }
         out[lag] = sum;
