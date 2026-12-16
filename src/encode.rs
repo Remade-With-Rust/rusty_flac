@@ -1204,12 +1204,11 @@ fn rice_sums_into(res: &[i32], out: &mut [u64]) {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
-            // A row of at most 16 sums means every zigzagged value is below
-            // 2^16 (`rice_stride`), so a partition of fewer than 2^16 of them
-            // sums inside u32: eight lanes a vector, two vectors for k 0..15.
-            if out.len() <= 16 && res.len() < 1 << 16 {
-                // SAFETY: guarded by the runtime AVX2 check.
-                unsafe { rice_sums_avx2_u32(res, out) };
+            // A row of at most 17 sums means every zigzagged value is below
+            // 2^16 (`rice_stride`).
+            if out.len() <= 17 && std::arch::is_x86_feature_detected!("popcnt") {
+                // SAFETY: guarded by the runtime AVX2 and POPCNT checks.
+                unsafe { rice_sums_planes(res, out) };
                 return;
             }
             // SAFETY: guarded by the runtime AVX2 check.
@@ -1344,30 +1343,69 @@ fn rice_stride(res: &[i32]) -> usize {
     ((32 - or.leading_zeros()) as usize).min(RICE_KMAX) + 1
 }
 
-/// [`rice_sums_avx2`] in u32 lanes, for rows of at most 16 sums: eight k per
-/// vector, so two shift-add pairs a sample where the u64 kernel needs four,
-/// and the row is written straight into `out` (no 31-entry stack row, no
-/// copy). The caller guarantees every value is below 2^16 and there are fewer
-/// than 2^16 of them, so no lane can overflow.
+/// The shifted sums from bit counts, for zigzagged values below 2^16.
+///
+/// `Σ (u >> k)` is `Σ_j 2^(j-k) · c_j` over the bits `j >= k`, where `c_j` says
+/// how many of the values have bit `j` set. So 32 values are turned into byte
+/// vectors, each bit position is counted with one mask and one `popcnt`, and
+/// the sums follow from the top bit down as `s = 2s + c`: about 3 instructions
+/// a value for the whole row, where shifting each value by every `k` took 12.
+///
+/// # Safety
+/// AVX2 and POPCNT must be available. `out` has at least one place, and every
+/// zigzagged value is below `2^(out.len() - 1)` and below 2^16.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
-#[target_feature(enable = "avx2")]
-unsafe fn rice_sums_avx2_u32(res: &[i32], out: &mut [u64]) {
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn rice_sums_planes(res: &[i32], out: &mut [u64]) {
     use core::arch::x86_64::*;
-    debug_assert!(out.len() <= 16 && res.iter().all(|&v| zigzag(v) < 1 << 16));
-    let sh0 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-    let sh1 = _mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15);
-    let mut a0 = _mm256_setzero_si256();
-    let mut a1 = _mm256_setzero_si256();
-    for &v in res {
-        let b = _mm256_set1_epi32(zigzag(v) as i32);
-        a0 = _mm256_add_epi32(a0, _mm256_srlv_epi32(b, sh0));
-        a1 = _mm256_add_epi32(a1, _mm256_srlv_epi32(b, sh1));
+    debug_assert!(res
+        .iter()
+        .all(|&v| zigzag(v) >> (out.len() - 1).min(16) == 0));
+    out.fill(0);
+    let bits = out.len() - 1;
+    let mut count = |block: &[i32; 32]| {
+        let p = block.as_ptr() as *const __m256i;
+        // Zigzagged, then packed to 16 bits (the order of the lanes does not
+        // matter to a count).
+        let fold = |i: usize| {
+            let v = _mm256_loadu_si256(p.add(i));
+            _mm256_xor_si256(_mm256_add_epi32(v, v), _mm256_srai_epi32::<31>(v))
+        };
+        let a = _mm256_packus_epi32(fold(0), fold(1));
+        let b = _mm256_packus_epi32(fold(2), fold(3));
+        let mut sum = 0u64;
+        let mut planes = |mut bytes: __m256i, low: usize, n: usize| {
+            for k in (low..low + n).rev() {
+                let set = (_mm256_movemask_epi8(bytes) as u32).count_ones();
+                sum = 2 * sum + u64::from(set);
+                out[k] += sum;
+                bytes = _mm256_add_epi8(bytes, bytes);
+            }
+        };
+        if bits > 8 {
+            let n = bits - 8;
+            let high = _mm256_packus_epi16(_mm256_srli_epi16::<8>(a), _mm256_srli_epi16::<8>(b));
+            // The top bit in use to bit 7 of its byte.
+            planes(
+                _mm256_sll_epi16(high, _mm_cvtsi32_si128(8 - n as i32)),
+                8,
+                n,
+            );
+        }
+        let n = bits.min(8);
+        let byte = _mm256_set1_epi16(0xff);
+        let low = _mm256_packus_epi16(_mm256_and_si256(a, byte), _mm256_and_si256(b, byte));
+        planes(_mm256_sll_epi16(low, _mm_cvtsi32_si128(8 - n as i32)), 0, n);
+    };
+    let (blocks, rest) = res.split_at(res.len() / 32 * 32);
+    for block in blocks.chunks_exact(32) {
+        count(block.try_into().expect("32 values"));
     }
-    let mut lanes = [0u32; 16];
-    _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, a0);
-    _mm256_storeu_si256(lanes.as_mut_ptr().add(8) as *mut __m256i, a1);
-    for (o, &l) in out.iter_mut().zip(&lanes) {
-        *o = l as u64;
+    if !rest.is_empty() {
+        // Zeros have no bits to count.
+        let mut block = [0i32; 32];
+        block[..rest.len()].copy_from_slice(rest);
+        count(&block);
     }
 }
 
@@ -4465,29 +4503,28 @@ mod tests {
             rice_sums_scalar_into(&res, &mut scalar);
             assert_eq!(scalar, unsafe { rice_sums_avx2(&res) }, "n={n}");
         }
-        // The u32-lane kernel: values just under 2^16, up to 65535 of them
-        // (the largest sum its guard admits), every row width up to 16.
-        for n in [0usize, 1, 7, 32, 4096, 65535] {
-            let res: Vec<i32> = (0..n)
-                .map(|i| {
-                    x = x.wrapping_mul(6364136223846793005).wrapping_add(7);
-                    let u = if i % 3 == 0 {
-                        0xffff
-                    } else {
-                        ((x >> 40) as u32) & 0xffff
-                    };
-                    // un-zigzag so zigzag(v) == u
-                    ((u >> 1) as i32) ^ -((u & 1) as i32)
-                })
-                .collect();
-            for width in 1..=16usize {
-                let mut scalar = vec![0u64; width];
+        // The bit-count kernel: every row width, values up to its top bit.
+        for n in [0usize, 1, 7, 31, 32, 33, 4096, 65535] {
+            for bits in 0..=16u32 {
+                let res: Vec<i32> = (0..n)
+                    .map(|i| {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(7);
+                        let top = ((1u64 << bits) - 1) as u32;
+                        let u = if i % 3 == 0 {
+                            top
+                        } else {
+                            (x >> 40) as u32 & top
+                        };
+                        // un-zigzag so zigzag(v) == u
+                        ((u >> 1) as i32) ^ -((u & 1) as i32)
+                    })
+                    .collect();
                 let mut full = [0u64; RICE_KMAX + 1];
                 rice_sums_scalar_into(&res, &mut full);
-                scalar.copy_from_slice(&full[..width]);
-                let mut fast = vec![0u64; width];
-                unsafe { rice_sums_avx2_u32(&res, &mut fast) };
-                assert_eq!(scalar, fast, "u32 n={n} width={width}");
+                let width = bits as usize + 1;
+                let mut fast = vec![7u64; width];
+                unsafe { rice_sums_planes(&res, &mut fast) };
+                assert_eq!(&full[..width], &fast[..], "n={n} bits={bits}");
             }
         }
     }
