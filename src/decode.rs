@@ -1476,8 +1476,12 @@ fn restore_lpc_scalar(buf: &mut [i32], qlp: &[i32], shift: u32) {
 pub fn decode(data: &[u8]) -> Result<(StreamInfo, Vec<Vec<i32>>), DecodeError> {
     let mut dec = Decoder::new(data)?;
     let info = dec.streaminfo().clone();
+    // The header's count is only a claim, and one flipped bit can make it 2^36.
+    // Reserve no more than a bit of input per sample accounts for: beyond that
+    // (near-silence) the vectors grow as the samples turn up.
+    let expected = info.total_samples.min(8 * data.len() as u64);
     let mut out: Vec<Vec<i32>> = (0..info.channels)
-        .map(|_| Vec::with_capacity(info.total_samples as usize))
+        .map(|_| Vec::with_capacity(expected as usize))
         .collect();
     while dec.next_frame(&mut out)?.is_some() {}
     Ok((info, out))
@@ -1864,6 +1868,22 @@ mod tests {
                 assert_eq!(b, want, "scalar order={order} shift={shift}");
             }
         }
+    }
+
+    /// A header that claims 2^36 - 1 samples must not make [`decode`] reserve
+    /// for them (it aborted the process).
+    #[test]
+    fn sample_count_is_only_a_claim() {
+        let (l, r) = test_signal(5000);
+        let mut enc = crate::Encoder::new(44100, 2, 16).unwrap();
+        enc.push_planar(&[&l, &r]).unwrap();
+        let mut stream = enc.finish();
+        // The count's 36 bits end at byte 18 of STREAMINFO, which starts at 8.
+        stream[8 + 13] |= 0x0f;
+        stream[8 + 14..8 + 18].fill(0xff);
+        let (info, out) = decode(&stream).unwrap();
+        assert_eq!(info.total_samples, (1 << 36) - 1);
+        assert_eq!(out, [l, r]);
     }
 
     #[test]
