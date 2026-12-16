@@ -513,16 +513,16 @@ impl<'a> BitReader<'a> {
         let most = 63 / kp1 as usize;
         let mut i = 0;
         while i < out.len() {
-            let Some(w) = data.get(pos..pos + 8) else {
+            let Some(w) = data.get(pos..).and_then(|d| d.first_chunk::<8>()) else {
                 break;
             };
             // Splice the next big-endian word under the valid bits. The bits
             // it ORs in below the window are the stream's own next bits, so a
             // later refill ORs identical values (idempotent).
-            buf |= u64::from_be_bytes(w.try_into().unwrap()) >> n;
-            let take = (63 - n) >> 3;
-            pos += take as usize;
-            n += take << 3;
+            buf |= u64::from_be_bytes(*w) >> n;
+            // Whole bytes up to 56..=63 valid bits.
+            pos += ((63 - n) >> 3) as usize;
+            n |= 56;
             let before = i;
             macro_rules! codes {
                 ($slot:expr) => {
