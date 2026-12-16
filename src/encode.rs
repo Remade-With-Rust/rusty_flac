@@ -1990,51 +1990,232 @@ fn autocorrelation_body<T: TaperWord>(
     // buffers, reused across every subframe analysis. Result in
     // `scratch.autoc`.
     let w = &mut scratch.words;
-    let (h, t, n) = (win.head.len(), win.tail.len(), samples.len());
-    regrow(w, n);
-    // Normalisation shift, from the samples: |x| = |s|·q < 2^(bits(s) + Q),
-    // so `x >> sh` is at most 2^b in magnitude. (Derived from the samples
-    // rather than from a pass over the products, and fused into the one
-    // windowing pass below.)
-    let lg = usize::BITS - n.saturating_sub(1).leading_zeros(); // ⌈log2 n⌉
-    let b = (62 - lg) / 2;
+    regrow(w, samples.len());
     let big = samples.iter().fold(0u32, |a, &s| a | s.unsigned_abs());
-    let q_bits = T::Q;
-    let sh = (u32::BITS - big.leading_zeros() + q_bits).saturating_sub(b);
-    // |s| <= 2^31 (32-bit encode), q <= 2^30: every s·q fits i64.
-    w.extend(
-        samples[..h]
-            .iter()
-            .zip(win.head)
-            .map(|(&s, &q)| ((s as i64 * q.widen()) >> sh) as u64),
-    );
-    // The flat middle, (s << Q) >> sh, as one shift of s.
-    if sh <= q_bits {
-        let up = q_bits - sh;
-        w.extend(samples[h..n - t].iter().map(|&s| ((s as i64) << up) as u64));
-    } else {
-        let down = sh - q_bits;
-        w.extend(
-            samples[h..n - t]
-                .iter()
-                .map(|&s| ((s >> down) as i64) as u64),
-        );
-    }
-    w.extend(
-        samples[n - t..]
-            .iter()
-            .zip(win.tail)
-            .map(|(&s, &q)| ((s as i64 * q.widen()) >> sh) as u64),
-    );
+    let sh = window_shift(samples.len(), big, T::Q);
+    window_samples(samples, win, sh, w);
     let mut sums = [0i64; 33];
     let sums = &mut sums[..=max_order];
     autocorr_int(w, sums);
-    // x = s·w·2^(Q−sh), so Σ x·x' = Σ (s·w)(s'·w') · 2^(2Q−2sh).
+    scale_lags(sums, sh, T::Q, &mut scratch.autoc);
+    big
+}
+
+/// Normalisation shift of a block of `n` samples whose magnitudes OR to `big`:
+/// `|x| = |s|·q < 2^(bits(s) + Q)`, so `x >> shift` is at most 2^b in magnitude
+/// with `2b + ⌈log2 n⌉ ≤ 62`.
+fn window_shift(n: usize, big: u32, q_bits: u32) -> u32 {
+    let lg = usize::BITS - n.saturating_sub(1).leading_zeros(); // ⌈log2 n⌉
+    let b = (62 - lg) / 2;
+    (u32::BITS - big.leading_zeros() + q_bits).saturating_sub(b)
+}
+
+/// Append `samples` under `win`, shifted right by `sh`, to `w`.
+#[inline(always)]
+fn window_samples<T: TaperWord>(samples: &[i32], win: Window<'_, T>, sh: u32, w: &mut Vec<u64>) {
+    let (h, t, n) = (win.head.len(), win.tail.len(), samples.len());
+    // |s| <= 2^31 (32-bit encode), q <= 2^30: every s·q fits i64.
+    let taper = |(&s, &q): (&i32, &T)| ((s as i64 * q.widen()) >> sh) as u64;
+    w.extend(samples[..h].iter().zip(win.head).map(taper));
+    // The flat middle, (s << Q) >> sh, as one shift of s.
+    let middle = &samples[h..n - t];
+    if sh <= T::Q {
+        let up = T::Q - sh;
+        w.extend(middle.iter().map(|&s| ((s as i64) << up) as u64));
+    } else {
+        let down = sh - T::Q;
+        w.extend(middle.iter().map(|&s| ((s >> down) as i64) as u64));
+    }
+    w.extend(samples[n - t..].iter().zip(win.tail).map(taper));
+}
+
+/// The lag sums as the float autocorrelation they stand for: `x = s·w·2^(Q−sh)`,
+/// so `Σ x·x' = Σ (s·w)(s'·w') · 2^(2Q−2sh)`.
+fn scale_lags(sums: &[i64], sh: u32, q_bits: u32, autoc: &mut Vec<f64>) {
     let scale = pow2(2 * sh as i32 - 2 * q_bits as i32);
-    let autoc = &mut scratch.autoc;
     autoc.clear();
     autoc.extend(sums.iter().map(|&v| v as f64 * scale));
-    big
+}
+
+/// The lag sums of a block's middle, where its first window is flat. The second
+/// window's tapers are shorter, so it is flat there too and has the same ones.
+struct FlatMiddle {
+    /// Samples before and after the middle.
+    head: usize,
+    tail: usize,
+    /// OR of `|s|` over the whole block.
+    peak: u32,
+    sums: [i64; LPC_MAX_ORDER + 1],
+}
+
+/// [`autocorrelation`] for the windows of one block in turn, widest tapers
+/// first: the first call leaves the middle's sums in `flat`, and the later ones
+/// only go over the edges.
+fn autocorrelation_shared(
+    samples: &[i32],
+    max_order: usize,
+    win: Window<'_>,
+    scratch: &mut EncodeScratch,
+    flat: &mut Option<FlatMiddle>,
+) -> u32 {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: guarded by the runtime AVX2 check.
+        return unsafe { autocorrelation_shared_avx2(samples, max_order, win, scratch, flat) };
+    }
+    autocorrelation_shared_body(samples, max_order, win, scratch, flat)
+}
+
+/// [`autocorrelation_shared`] compiled for AVX2 (see [`autocorrelation_avx2`]).
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2")]
+unsafe fn autocorrelation_shared_avx2(
+    samples: &[i32],
+    max_order: usize,
+    win: Window<'_>,
+    scratch: &mut EncodeScratch,
+    flat: &mut Option<FlatMiddle>,
+) -> u32 {
+    autocorrelation_shared_body(samples, max_order, win, scratch, flat)
+}
+
+#[inline(always)]
+fn autocorrelation_shared_body(
+    samples: &[i32],
+    max_order: usize,
+    win: Window<'_>,
+    scratch: &mut EncodeScratch,
+    flat: &mut Option<FlatMiddle>,
+) -> u32 {
+    let (n, (h, t)) = (samples.len(), (win.head.len(), win.tail.len()));
+    let w = &mut scratch.words;
+    let mut sums = [0i64; LPC_MAX_ORDER + 1];
+    let sums = &mut sums[..=max_order];
+    let (peak, sh) = match flat {
+        Some(f) if h <= f.head && t <= f.tail => {
+            let sh = window_shift(n, f.peak, WIN_Q);
+            sums.copy_from_slice(&f.sums[..=max_order]);
+            // Each edge with the `max_order` samples next to it.
+            let head = Window { tail: &[], ..win };
+            regrow(w, f.head + max_order);
+            window_samples(&samples[..f.head + max_order], head, sh, w);
+            edge_lags::<true>(w, f.head, sums);
+            let tail = Window { head: &[], ..win };
+            regrow(w, f.tail + max_order);
+            window_samples(&samples[n - f.tail - max_order..], tail, sh, w);
+            edge_lags::<false>(w, f.tail, sums);
+            (f.peak, sh)
+        }
+        // No pair of samples may reach from one edge into the other.
+        _ if n - h - t > max_order => {
+            let peak = samples.iter().fold(0u32, |a, &s| a | s.unsigned_abs());
+            let sh = window_shift(n, peak, WIN_Q);
+            regrow(w, n);
+            window_samples(samples, win, sh, w);
+            autocorr_int(&w[h..n - t], sums);
+            let mut f = FlatMiddle {
+                head: h,
+                tail: t,
+                peak,
+                sums: [0; LPC_MAX_ORDER + 1],
+            };
+            f.sums[..=max_order].copy_from_slice(sums);
+            *flat = Some(f);
+            edge_lags::<true>(w, h, sums);
+            edge_lags::<false>(w, t, sums);
+            (peak, sh)
+        }
+        _ => return autocorrelation_body(samples, max_order, win, scratch),
+    };
+    scale_lags(sums, sh, WIN_Q, &mut scratch.autoc);
+    peak
+}
+
+/// Add to `out[lag]` the products of one edge of `x`, as [`autocorr_int`]: with
+/// `AFTER`, each of the first `len` samples times the one `lag` after it, and
+/// without, each of the last `len` times the one `lag` before.
+#[inline(always)]
+fn edge_lags<const AFTER: bool>(x: &[u64], len: usize, out: &mut [i64]) {
+    // The partner is always there.
+    assert!(len + out.len() <= x.len() + 1);
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if out.len() <= 13 && std::arch::is_x86_feature_detected!("avx2") {
+        macro_rules! lags {
+            ($($k:literal)+) => {
+                match out.len() {
+                    // SAFETY: AVX2 was just detected, the bounds asserted above.
+                    $($k => unsafe { edge_lags_avx2::<$k, AFTER>(x, len, out) },)+
+                    _ => {}
+                }
+            };
+        }
+        return lags!(1 2 3 4 5 6 7 8 9 10 11 12 13);
+    }
+    edge_lags_scalar::<AFTER>(x, len, out);
+}
+
+fn edge_lags_scalar<const AFTER: bool>(x: &[u64], len: usize, out: &mut [i64]) {
+    let mul = |(&a, &b): (&u64, &u64)| a as i32 as i64 * b as i32 as i64;
+    let n = x.len();
+    for (lag, o) in out.iter_mut().enumerate() {
+        let (edge, partner) = if AFTER {
+            (&x[..len], &x[lag..lag + len])
+        } else {
+            (&x[n - len..], &x[n - len - lag..n - lag])
+        };
+        *o += edge.iter().zip(partner).map(mul).sum::<i64>();
+    }
+}
+
+/// # Safety
+/// AVX2 must be available, `out.len() == K` and `len + K <= x.len() + 1`.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2")]
+unsafe fn edge_lags_avx2<const K: usize, const AFTER: bool>(
+    x: &[u64],
+    len: usize,
+    out: &mut [i64],
+) {
+    use core::arch::x86_64::*;
+    let from = x.as_ptr().add(if AFTER { 0 } else { x.len() - len });
+    let mut acc = [_mm256_setzero_si256(); K];
+    macro_rules! step {
+        ($at:expr) => {
+            let at = $at;
+            let y = _mm256_loadu_si256(at as *const __m256i);
+            for (j, a) in acc.iter_mut().enumerate() {
+                let partner = if AFTER { at.add(j) } else { at.sub(j) };
+                let x = _mm256_loadu_si256(partner as *const __m256i);
+                *a = _mm256_add_epi64(*a, _mm256_mul_epi32(x, y));
+            }
+        };
+    }
+    let mut done = 0;
+    // As in `lag_group`.
+    if K <= 10 {
+        while done + 8 <= len {
+            step!(from.add(done));
+            step!(from.add(done + 4));
+            done += 8;
+        }
+    }
+    while done + 4 <= len {
+        step!(from.add(done));
+        done += 4;
+    }
+    for (j, (o, a)) in out.iter_mut().zip(acc).enumerate() {
+        let mut lanes = [0i64; 4];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, a);
+        *o += lanes.iter().sum::<i64>();
+        for i in done..len {
+            let partner = if AFTER {
+                from.add(i + j)
+            } else {
+                from.add(i).sub(j)
+            };
+            *o += *from.add(i) as i32 as i64 * *partner as i32 as i64;
+        }
+    }
 }
 
 /// `2^e` as an f64, exactly (normal range only).
@@ -2673,17 +2854,22 @@ fn realize_best_window(
 }
 
 /// The cheap half of an LPC candidate: autocorrelation + Levinson + order
-/// selection from residual energy. No residual computed yet.
+/// selection from residual energy. No residual computed yet. `flat`: what this
+/// block's windows share, when there will be more than one.
 fn lpc_estimate(
     samples: &[i32],
     bps: u32,
     max_order: usize,
     win: Window,
+    flat: Option<&mut Option<FlatMiddle>>,
     stats: &mut EncodeStats,
     scratch: &mut EncodeScratch,
 ) -> Option<LpcEstimate> {
     let n = samples.len();
-    let peak = autocorrelation(samples, max_order, win, &mut *scratch);
+    let peak = match flat {
+        Some(flat) => autocorrelation_shared(samples, max_order, win, &mut *scratch, flat),
+        None => autocorrelation(samples, max_order, win, &mut *scratch),
+    };
     let autoc = &scratch.autoc;
     if autoc[0] <= 0.0 {
         return None;
@@ -3070,6 +3256,7 @@ enum SubframeKind {
 struct ArmEstimate {
     constant: Option<i32>,
     ests: Vec<Option<LpcEstimate>>,
+    flat: Option<FlatMiddle>,
     est_bits: u64,
 }
 
@@ -3141,6 +3328,7 @@ fn estimate_arm(
         return ArmEstimate {
             constant: Some(samples[0]),
             ests: Vec::new(),
+            flat: None,
             est_bits: 8 + arm.wasted as u64 + bps as u64,
         };
     }
@@ -3148,6 +3336,7 @@ fn estimate_arm(
     // Phase 1 estimates only the FIRST window — arm/mode ranking correlates
     // strongly across windows, so the second window's estimate is deferred to
     // realization (realize_arm), skipping two autocorrelations per pruned arm.
+    let mut flat = None;
     let ests: Vec<Option<LpcEstimate>> = if max_order >= 1 {
         debug_assert_eq!(wins.n, n, "window cache not sized for this block");
         // Sized for every window: realize_arm appends the remaining windows'
@@ -3159,6 +3348,7 @@ fn estimate_arm(
             bps,
             max_order,
             wins.get(0),
+            (wins.count() > 1).then_some(&mut flat),
             stats,
             scratch,
         ));
@@ -3188,6 +3378,7 @@ fn estimate_arm(
     ArmEstimate {
         constant: None,
         ests,
+        flat,
         est_bits: est_bits + arm.wasted as u64,
     }
 }
@@ -3222,6 +3413,7 @@ fn realize_arm(
     // the window-0 estimate and its coefficients are not re-cloned here.
     let max_order = max_lpc_order.min(n / 2);
     let mut all_ests: Vec<Option<LpcEstimate>> = est.ests;
+    let mut flat = est.flat;
     if max_order >= 1 {
         for k in all_ests.len()..wins.count() {
             all_ests.push(lpc_estimate(
@@ -3229,6 +3421,7 @@ fn realize_arm(
                 bps,
                 max_order,
                 wins.get(k),
+                Some(&mut flat),
                 stats,
                 &mut *scratch,
             ));
@@ -4438,6 +4631,62 @@ mod tests {
 
     /// The paired-lag scalar kernel equals the per-lag definition for every
     /// lag count (odd counts take the single-lag tail) and short blocks.
+    /// The windows of a block through the shared middle against each on its own.
+    #[test]
+    fn shared_autocorrelation_matches_separate() {
+        let mut x = 77u64;
+        for n in [BLOCK_SIZE, 4608, 1153, 192, 40, 27, 16, 3] {
+            for bits in [1u32, 15, 24] {
+                let s: Vec<i32> = (0..n)
+                    .map(|_| {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(11);
+                        (x >> 32) as i32 >> (31 - bits)
+                    })
+                    .collect();
+                let mut cache = WindowCache::default();
+                cache.ensure(n, BLOCK_SIZE);
+                for order in [1usize, 4, 8, 12] {
+                    let order = order.min(n - 1);
+                    let (mut a, mut b) = (EncodeScratch::default(), EncodeScratch::default());
+                    let mut flat = None;
+                    for k in 0..2 {
+                        let want = autocorrelation(&s, order, cache.get(k), &mut a);
+                        let got =
+                            autocorrelation_shared(&s, order, cache.get(k), &mut b, &mut flat);
+                        assert_eq!(got, want, "n={n} bits={bits} order={order} window {k}");
+                        assert_eq!(
+                            b.autoc, a.autoc,
+                            "n={n} bits={bits} order={order} window {k}"
+                        );
+                        let mut c = EncodeScratch::default();
+                        let mut flat = None;
+                        autocorrelation_shared_body(&s, order, cache.get(k), &mut c, &mut flat);
+                        assert_eq!(c.autoc, a.autoc, "body n={n} order={order} window {k}");
+                    }
+                }
+            }
+        }
+        // The scalar edges against their definition.
+        let x: Vec<u64> = (0..60i64)
+            .map(|i| (i * i * 37 % 1001 - 500) as u64)
+            .collect();
+        for len in [0usize, 1, 5, 48] {
+            let (mut a, mut b) = ([3i64; 13], [3i64; 13]);
+            edge_lags_scalar::<true>(&x, len, &mut a);
+            edge_lags_scalar::<false>(&x, len, &mut b);
+            for lag in 0..13 {
+                let at = |i: usize| x[i] as i64;
+                let after: i64 = (0..len).map(|i| at(i) * at(i + lag)).sum();
+                let before: i64 = (60 - len..60).map(|i| at(i) * at(i - lag)).sum();
+                assert_eq!((a[lag], b[lag]), (3 + after, 3 + before));
+            }
+            let (mut c, mut d) = ([3i64; 13], [3i64; 13]);
+            edge_lags::<true>(&x, len, &mut c);
+            edge_lags::<false>(&x, len, &mut d);
+            assert_eq!((a, b), (c, d), "len={len}");
+        }
+    }
+
     #[test]
     fn autocorr_int_scalar_matches_definition() {
         let mut x = 7u64;
