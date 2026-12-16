@@ -82,6 +82,7 @@ pub fn crc16(data: &[u8]) -> u16 {
     if data.len() >= 64
         && std::arch::is_x86_feature_detected!("pclmulqdq")
         && std::arch::is_x86_feature_detected!("ssse3")
+        && std::arch::is_x86_feature_detected!("avx")
     {
         // SAFETY: the CPU supports the features the kernel was compiled for.
         return unsafe { crc16_clmul(data) };
@@ -109,7 +110,8 @@ const fn xpow_mod(n: u32) -> u64 {
 ///
 /// The message is read as 128-bit big-endian blocks (bit 127 = the first
 /// message bit, so a block is a polynomial with bit i = x^i, which is what
-/// PCLMULQDQ multiplies). Four accumulators X_j each take every fourth
+/// PCLMULQDQ multiplies). Compiled for AVX, whose three-operand forms spare the
+/// register copies that two products of one accumulator take otherwise. Four accumulators X_j each take every fourth
 /// block: X <- X * x^512 + B, where X * x^512 = X_hi * x^576 + X_lo * x^512
 /// ≡ X_hi * (x^576 mod P) + X_lo * (x^512 mod P) — two 64x16-bit carry-less
 /// products that fit 128 bits, so the accumulator stays congruent to its
@@ -121,7 +123,7 @@ const fn xpow_mod(n: u32) -> u64 {
 /// accumulator's 16 big-endian bytes is exactly X * x^16 mod P, which is the
 /// CRC of everything folded so far; the tail then continues from it.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[target_feature(enable = "pclmulqdq,ssse3")]
+#[target_feature(enable = "avx,pclmulqdq,ssse3")]
 unsafe fn crc16_clmul(data: &[u8]) -> u16 {
     use core::arch::x86_64::*;
     debug_assert!(data.len() >= 64);
