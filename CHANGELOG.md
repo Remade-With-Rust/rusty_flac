@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.6.1...v0.7.0) - 2026-12-22
+
+### Fixed
+
+- *(encode)* refuse samples outside the bit depth
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into pr41
+- Merge pull request #45 from aclater/agent/ci-debug-msrv
+- Merge pull request #44 from aclater/agent/encode-is-subset
+- Merge pull request #43 from aclater/agent/decode-frame-properties
+- Merge pull request #42 from aclater/agent/encode-sample-range
+
 ## [0.6.1](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.6.0...v0.6.1) - 2026-12-22
 
 ### Fixed
