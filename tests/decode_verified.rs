@@ -45,7 +45,8 @@ fn intact_stream_passes() {
 #[test]
 fn dropped_duplicated_swapped_or_cut_frames_fail() {
     let (info, f) = frames();
-    // These all decode fine with the plain decoder.
+    // Each passes the CRC checks. The plain decoder accepts all but the
+    // repeat, which it refuses for holding more samples than STREAMINFO says.
     for order in [
         &[0, 1, 2, 3][..],       // last frame cut off
         &[0, 1, 3, 4][..],       // frame 2 missing
@@ -53,7 +54,8 @@ fn dropped_duplicated_swapped_or_cut_frames_fail() {
         &[0, 2, 1, 3, 4][..],    // swapped
     ] {
         let s = build(&info, order, &f);
-        assert!(decode(&s).is_ok(), "{order:?}");
+        let repeat = order.len() > f.len();
+        assert_eq!(decode(&s).is_ok(), !repeat, "{order:?}");
         assert!(is_inconsistent(decode_verified(&s)), "{order:?}");
     }
 }
