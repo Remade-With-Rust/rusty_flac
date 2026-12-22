@@ -690,11 +690,12 @@ impl Encoder {
         if self.streaming.is_some() {
             return self.encode_stream_after_take();
         }
-        // RUSTY_FLAC_TIMING=1: print coarse stage shares to stderr (wiring
-        // audit / campaign tool; zero cost when unset).
-        #[cfg(feature = "std")]
+        // RUSTY_FLAC_TIMING=1 with the `profile` feature: print coarse stage
+        // shares to stderr (a measurement tool; a shipped build never reads
+        // the environment or prints).
+        #[cfg(feature = "profile")]
         let timing = std::env::var_os("RUSTY_FLAC_TIMING").is_some();
-        #[cfg(feature = "std")]
+        #[cfg(feature = "profile")]
         let t0 = std::time::Instant::now();
         let n = self.chans.first().map_or(0, |c| c.len());
         let bps = self.bps;
@@ -733,9 +734,9 @@ impl Encoder {
             max_fs = 0;
         }
 
-        #[cfg(feature = "std")]
+        #[cfg(feature = "profile")]
         let t_frames = t0.elapsed();
-        #[cfg(feature = "std")]
+        #[cfg(feature = "profile")]
         let t1 = std::time::Instant::now();
 
         // STREAMINFO (34 bytes). Block sizes are the NOMINAL blocking (the
@@ -754,7 +755,7 @@ impl Encoder {
             si.write_bits(byte as u64, 8);
         }
         let si = si.into_bytes();
-        #[cfg(feature = "std")]
+        #[cfg(feature = "profile")]
         if timing {
             eprintln!(
                 "rusty_flac timing: frames {:.1} ms, md5+streaminfo {:.1} ms",

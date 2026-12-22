@@ -444,6 +444,11 @@ impl<'a> BitReader<'a> {
                 q += self.nbits;
                 self.bitbuf = 0;
                 self.nbits = 0;
+                // No residual has a quotient anywhere near 2^31: refuse the
+                // run rather than let it wrap (callers add one and shift it).
+                if q > 1 << 31 {
+                    return None;
+                }
                 continue;
             }
             q += lead;
@@ -874,5 +879,19 @@ mod tests {
         for q in [0u32, 1, 7, 8, 9, 63, 64, 65, 200] {
             assert_eq!(br.read_unary(), Some(q), "q={q}");
         }
+    }
+
+    /// A run of zeros longer than any residual quotient (#46) is refused, not
+    /// wrapped: 2^31 zero bits is 256 MiB.
+    #[test]
+    fn read_unary_refuses_an_absurd_run() {
+        // 2^31 + 512 zeros, then the terminating 1: a complete code whose
+        // quotient no stream can need (callers would add one and shift it).
+        let mut zeros = vec![0u8; (1 << 28) + 64];
+        zeros.push(0x80);
+        assert_eq!(BitReader::new(&zeros).read_unary(), None);
+        let mut short = vec![0u8; 1 << 10];
+        short.push(0x80);
+        assert_eq!(BitReader::new(&short).read_unary(), Some(8 << 10));
     }
 }

@@ -24,8 +24,7 @@ include = [
 
 [features]
 default = ["std"]
-# `std`: per-thread scratch buffers, runtime AVX2 detection, the
-# RUSTY_FLAC_TIMING stage print. Without it the crate is `no_std` + `alloc`
+# `std`: per-thread scratch buffers and runtime AVX2 detection. Without it the crate is `no_std` + `alloc`
 # and needs `libm` for its floating-point math.
 std = []
 # Pure-Rust libm for cos / log2 / exp2 / round. Required without `std`; with
@@ -33,8 +32,9 @@ std = []
 # chip built the same way (the libm functions are deterministic, the platform
 # libm is not guaranteed to be).
 libm = ["dep:libm"]
-# `profile`: the decode stage profiler (`rusty_flac::profile`), measurement
-# only and never in a shipped build. Off, every scope is a zero-sized no-op.
+# `profile`: the decode stage profiler (`rusty_flac::profile`) and the
+# encoder's RUSTY_FLAC_TIMING stage print, measurement only and never in a
+# shipped build. Off, every scope is a zero-sized no-op.
 profile = ["std"]
 
 [dependencies]

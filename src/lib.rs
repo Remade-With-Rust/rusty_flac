@@ -17,9 +17,10 @@
 //!
 //! The crate is `no_std` + `alloc` with `default-features = false` plus the
 //! `libm` feature (pure-Rust math for the window design, LPC quantisation and
-//! the Rice estimate). The `std` feature adds per-thread scratch reuse,
-//! runtime AVX2 detection and the `RUSTY_FLAC_TIMING` stage print; the
-//! output bytes do not depend on it — only on whether `libm` is in use.
+//! the Rice estimate). The `std` feature adds per-thread scratch reuse and
+//! runtime AVX2 detection; the output bytes do not depend on it — only on
+//! whether `libm` is in use. The `RUSTY_FLAC_TIMING` stage print needs the
+//! `profile` feature.
 
 extern crate alloc;
 #[cfg(test)]
