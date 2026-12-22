@@ -78,6 +78,8 @@ pub enum EncodeError {
     RaggedInput,
     /// Block size outside FLAC's 16..=65535.
     BadBlockSize(u32),
+    /// A sample does not fit the encoder's bit depth (the offending value).
+    SampleOutOfRange(i32),
 }
 
 impl core::fmt::Display for EncodeError {
@@ -91,6 +93,9 @@ impl core::fmt::Display for EncodeError {
                 write!(f, "flac: interleaved length not a channel multiple")
             }
             EncodeError::BadBlockSize(b) => write!(f, "flac: bad block size {b}"),
+            EncodeError::SampleOutOfRange(v) => {
+                write!(f, "flac: sample {v} does not fit the bit depth")
+            }
         }
     }
 }
@@ -227,6 +232,23 @@ impl Encoder {
         })
     }
 
+    /// Whether the stream this encoder writes stays in the FLAC Subset (RFC
+    /// 9639 section 7), as far as the settings decide it: the sample rate
+    /// must be one a frame header can state (whole kHz up to 255, any rate
+    /// up to 65,535 Hz, or tens of Hz up to 655,350 Hz; other rates are
+    /// accepted by [`Encoder::new`] but can only be signalled in STREAMINFO),
+    /// and the block size at most 16384, or 4608 up to 48 kHz. Encoder
+    /// settings other than these (LPC order, partition order) never leave
+    /// the Subset.
+    pub fn is_subset(&self) -> bool {
+        let max_block = if self.sample_rate <= 48_000 {
+            4608
+        } else {
+            16_384
+        };
+        sample_rate_code(self.sample_rate).0 != 0 && self.block_size <= max_block
+    }
+
     /// `0..=8`, the ffmpeg/libFLAC-style speed-vs-ratio knob (maps onto the max
     /// LPC order searched).
     pub fn set_compression_level(&mut self, level: u32) {
@@ -260,12 +282,34 @@ impl Encoder {
         Ok(())
     }
 
-    /// Append interleaved samples (len must be a channel multiple).
+    /// Reject samples outside `-2^(bps-1)..2^(bps-1)`: they cannot be coded
+    /// at this depth, and a decoder would see a different stream than the one
+    /// the MD5 was taken over. Nothing is buffered when this fails.
+    fn check_range(&self, samples: &[i32]) -> Result<(), EncodeError> {
+        if self.bps >= 32 {
+            return Ok(());
+        }
+        let (lo, hi) = (-(1i32 << (self.bps - 1)), (1i32 << (self.bps - 1)) - 1);
+        let (min, max) = samples
+            .iter()
+            .fold((i32::MAX, i32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+        if min < lo {
+            return Err(EncodeError::SampleOutOfRange(min));
+        }
+        if max > hi {
+            return Err(EncodeError::SampleOutOfRange(max));
+        }
+        Ok(())
+    }
+
+    /// Append interleaved samples (len must be a channel multiple, each
+    /// sample within the encoder's bit depth).
     pub fn push_interleaved(&mut self, samples: &[i32]) -> Result<(), EncodeError> {
         let ch = self.channels;
         if samples.len() % ch != 0 {
             return Err(EncodeError::RaggedInput);
         }
+        self.check_range(samples)?;
         // Nothing to add. (The multichannel loop below indexed `samples[c..]`,
         // which panicked on an empty slice for channels past the first.)
         if samples.is_empty() {
@@ -315,6 +359,12 @@ impl Encoder {
         let ch = self.channels;
         if bytes.len() % (2 * ch) != 0 {
             return Err(EncodeError::RaggedInput);
+        }
+        // Below 16 bits a 16-bit sample may not fit: refuse before buffering.
+        if self.bps < 16 {
+            for c in bytes.chunks_exact(2) {
+                self.check_range(&[i16::from_le_bytes([c[0], c[1]]) as i32])?;
+            }
         }
         let frames = bytes.len() / (2 * ch);
         for chan in self.chans.iter_mut() {
@@ -391,6 +441,9 @@ impl Encoder {
         let n = planes[0].len();
         if planes.iter().any(|p| p.len() != n) {
             return Err(EncodeError::RaggedInput);
+        }
+        for plane in planes {
+            self.check_range(plane)?;
         }
         for (chan, plane) in self.chans.iter_mut().zip(planes) {
             chan.extend_from_slice(plane);
@@ -1177,7 +1230,6 @@ fn write_utf8(bw: &mut BitWriter, val: u64) {
     }
 }
 
-/// FLAC frame-header sample-size code for a bit depth.
 /// Frame-header sample-rate code (RFC 9639 section 9.1.2), with the uncommon
 /// rate that codes 12-14 append after the block size as `(value, bits)`.
 ///
@@ -1214,6 +1266,7 @@ fn sample_rate_code(rate: u32) -> (u64, Option<(u64, u32)>) {
     }
 }
 
+/// FLAC frame-header sample-size code for a bit depth.
 fn sample_size_code(bps: u32) -> u64 {
     match bps {
         8 => 1,

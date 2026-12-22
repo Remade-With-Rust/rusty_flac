@@ -402,16 +402,25 @@ impl FrameDecoder {
             7 => br.read_bits(16).ok_or(DecodeError::Truncated)? as usize + 1,
             _ => 256usize << (bs_code - 8),
         };
-        match sr_code {
-            0..=11 => {} // streaminfo / table rates — frame data doesn't need it
-            12 => {
-                br.read_bits(8).ok_or(DecodeError::Truncated)?;
-            }
-            13 | 14 => {
-                br.read_bits(16).ok_or(DecodeError::Truncated)?;
-            }
+        // The frame header may restate the sample rate (checked below).
+        let frame_rate = match sr_code {
+            0 => None,
+            1 => Some(88_200),
+            2 => Some(176_400),
+            3 => Some(192_000),
+            4 => Some(8_000),
+            5 => Some(16_000),
+            6 => Some(22_050),
+            7 => Some(24_000),
+            8 => Some(32_000),
+            9 => Some(44_100),
+            10 => Some(48_000),
+            11 => Some(96_000),
+            12 => Some(br.read_bits(8).ok_or(DecodeError::Truncated)? * 1000),
+            13 => Some(br.read_bits(16).ok_or(DecodeError::Truncated)?),
+            14 => Some(br.read_bits(16).ok_or(DecodeError::Truncated)? * 10),
             _ => return Err(DecodeError::BadFrameHeader("sample-rate code 15")),
-        }
+        };
         let bps = match ss_code {
             0 => self.info.bits_per_sample,
             1 => 8,
@@ -429,6 +438,21 @@ impl FrameDecoder {
         let hcrc = br.read_bits(8).ok_or(DecodeError::Truncated)? as u8;
         if crc8(&data[..hdr_len]) != hcrc {
             return Err(DecodeError::BadFrameHeader("crc8"));
+        }
+        // RFC 9639 section 9.1.6: a block size of 65536 is forbidden.
+        if bs > 65535 {
+            return Err(DecodeError::BadFrameHeader("blocksize 65536"));
+        }
+        // Rate and depth in the header must be the ones STREAMINFO gives (a
+        // decoder may stop here, RFC 9639 section 9). The depth also drives
+        // `Sample::scale`, which would otherwise scale a frame wrongly. A
+        // STREAMINFO rate of 0 (unknown, e.g. a container that does not give
+        // one) is not compared.
+        if frame_rate.is_some_and(|r| self.info.sample_rate != 0 && r != self.info.sample_rate) {
+            return Err(DecodeError::Inconsistent("frame sample rate"));
+        }
+        if bps != self.info.bits_per_sample {
+            return Err(DecodeError::Inconsistent("frame bit depth"));
         }
 
         // --- channels for this assignment ---
