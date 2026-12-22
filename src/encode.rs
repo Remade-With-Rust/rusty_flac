@@ -78,6 +78,8 @@ pub enum EncodeError {
     RaggedInput,
     /// Block size outside FLAC's 16..=65535.
     BadBlockSize(u32),
+    /// A sample does not fit the encoder's bit depth (the offending value).
+    SampleOutOfRange(i32),
 }
 
 impl core::fmt::Display for EncodeError {
@@ -91,6 +93,9 @@ impl core::fmt::Display for EncodeError {
                 write!(f, "flac: interleaved length not a channel multiple")
             }
             EncodeError::BadBlockSize(b) => write!(f, "flac: bad block size {b}"),
+            EncodeError::SampleOutOfRange(v) => {
+                write!(f, "flac: sample {v} does not fit the bit depth")
+            }
         }
     }
 }
@@ -260,12 +265,34 @@ impl Encoder {
         Ok(())
     }
 
-    /// Append interleaved samples (len must be a channel multiple).
+    /// Reject samples outside `-2^(bps-1)..2^(bps-1)`: they cannot be coded
+    /// at this depth, and a decoder would see a different stream than the one
+    /// the MD5 was taken over. Nothing is buffered when this fails.
+    fn check_range(&self, samples: &[i32]) -> Result<(), EncodeError> {
+        if self.bps >= 32 {
+            return Ok(());
+        }
+        let (lo, hi) = (-(1i32 << (self.bps - 1)), (1i32 << (self.bps - 1)) - 1);
+        let (min, max) = samples
+            .iter()
+            .fold((i32::MAX, i32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+        if min < lo {
+            return Err(EncodeError::SampleOutOfRange(min));
+        }
+        if max > hi {
+            return Err(EncodeError::SampleOutOfRange(max));
+        }
+        Ok(())
+    }
+
+    /// Append interleaved samples (len must be a channel multiple, each
+    /// sample within the encoder's bit depth).
     pub fn push_interleaved(&mut self, samples: &[i32]) -> Result<(), EncodeError> {
         let ch = self.channels;
         if samples.len() % ch != 0 {
             return Err(EncodeError::RaggedInput);
         }
+        self.check_range(samples)?;
         // Nothing to add. (The multichannel loop below indexed `samples[c..]`,
         // which panicked on an empty slice for channels past the first.)
         if samples.is_empty() {
@@ -315,6 +342,12 @@ impl Encoder {
         let ch = self.channels;
         if bytes.len() % (2 * ch) != 0 {
             return Err(EncodeError::RaggedInput);
+        }
+        // Below 16 bits a 16-bit sample may not fit: refuse before buffering.
+        if self.bps < 16 {
+            for c in bytes.chunks_exact(2) {
+                self.check_range(&[i16::from_le_bytes([c[0], c[1]]) as i32])?;
+            }
         }
         let frames = bytes.len() / (2 * ch);
         for chan in self.chans.iter_mut() {
@@ -391,6 +424,9 @@ impl Encoder {
         let n = planes[0].len();
         if planes.iter().any(|p| p.len() != n) {
             return Err(EncodeError::RaggedInput);
+        }
+        for plane in planes {
+            self.check_range(plane)?;
         }
         for (chan, plane) in self.chans.iter_mut().zip(planes) {
             chan.extend_from_slice(plane);
