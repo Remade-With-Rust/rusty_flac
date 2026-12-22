@@ -85,5 +85,10 @@ fn encoder_output_digest() {
 ///
 /// Re-pinned when levels 0-2 went to a single analysis window (was
 /// 0xe0fd27cdb6828b64): intended, levels 3-8 unchanged.
+///
+/// Re-pinned when frame headers began stating the sample rate, keeping the
+/// stream in the FLAC Subset (issue #37; was 0xaaca7b9abedf7591): intended,
+/// only the header's rate code and the two CRCs change, every subframe is
+/// the same bits.
 #[cfg(feature = "libm")]
-const PINNED_LIBM: u64 = 0xaaca7b9abedf7591;
+const PINNED_LIBM: u64 = 0x0e0c_8467_e8f6_b8b1;
