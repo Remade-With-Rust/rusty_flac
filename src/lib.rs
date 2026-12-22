@@ -41,7 +41,8 @@ mod prof;
 mod window_table;
 
 pub use decode::{
-    decode, decode_with_limit, DecodeError, Decoder, FrameDecoder, Sample, StreamInfo,
+    decode, decode_verified, decode_with_limit, DecodeError, Decoder, FrameDecoder, Sample,
+    StreamInfo,
 };
 pub use encode::{EncodeError, EncodeStats, EncodedFrame, Encoder};
 
