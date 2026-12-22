@@ -750,6 +750,7 @@ impl Encoder {
         // local, disjoint from `self.stats`/`self.scratch`) and restored after
         // the frame is written. Stereo's mid and side are computed, so those
         // subframes own their samples (`Cow::Owned`, moved, not copied).
+        let sample_rate = self.sample_rate;
         let held_chans: Vec<Vec<i32>> = core::mem::take(&mut self.chans);
         let (assignment, subframes): (u64, Vec<Subframe<'_>>) = if self.channels == 2 && bps <= 24 {
             // Borrowed from the held channels, so a chosen left or right arm
@@ -799,12 +800,16 @@ impl Encoder {
         bw.write_bits(0, 1); // reserved (mandatory 0)
         bw.write_bits(0, 1); // blocking strategy: fixed block size
         bw.write_bits(7, 4); // block-size code 7 => explicit 16-bit (bs-1) below
-        bw.write_bits(0, 4); // sample-rate code 0 => from STREAMINFO
+        let (sr_code, sr_extra) = sample_rate_code(sample_rate);
+        bw.write_bits(sr_code, 4); // explicit, so the stream stays in the FLAC Subset
         bw.write_bits(assignment, 4); // 0/1..7 = independent, 8/9/10 = L-S / R-S / M-S
         bw.write_bits(sample_size_code(bps), 3);
         bw.write_bits(0, 1); // reserved (mandatory 0)
         write_utf8(&mut *bw, frame_number);
         bw.write_bits((bs as u64) - 1, 16); // block size - 1
+        if let Some((value, bits)) = sr_extra {
+            bw.write_bits(value, bits); // uncommon sample rate (codes 12-14)
+        }
         let hcrc = crc8(bw.bytes());
         bw.write_bits(hcrc as u64, 8);
 
@@ -1173,6 +1178,42 @@ fn write_utf8(bw: &mut BitWriter, val: u64) {
 }
 
 /// FLAC frame-header sample-size code for a bit depth.
+/// Frame-header sample-rate code (RFC 9639 section 9.1.2), with the uncommon
+/// rate that codes 12-14 append after the block size as `(value, bits)`.
+///
+/// The FLAC Subset (RFC 9639 section 7) forbids code 0 ("see STREAMINFO"), so
+/// every rate the header can state is stated: the eleven table rates, then
+/// whole kHz in 8 bits, whole Hz in 16 bits, or tens of Hz in 16 bits. Only a
+/// rate none of those can express falls back to code 0, and that stream is
+/// outside the Subset however it is written.
+fn sample_rate_code(rate: u32) -> (u64, Option<(u64, u32)>) {
+    let table = match rate {
+        88_200 => 1,
+        176_400 => 2,
+        192_000 => 3,
+        8_000 => 4,
+        16_000 => 5,
+        22_050 => 6,
+        24_000 => 7,
+        32_000 => 8,
+        44_100 => 9,
+        48_000 => 10,
+        96_000 => 11,
+        _ => 0,
+    };
+    if table != 0 {
+        (table, None)
+    } else if rate % 1000 == 0 && rate / 1000 <= 255 {
+        (12, Some((u64::from(rate / 1000), 8)))
+    } else if rate <= 65_535 {
+        (13, Some((u64::from(rate), 16)))
+    } else if rate % 10 == 0 && rate / 10 <= 65_535 {
+        (14, Some((u64::from(rate / 10), 16)))
+    } else {
+        (0, None)
+    }
+}
+
 fn sample_size_code(bps: u32) -> u64 {
     match bps {
         8 => 1,
