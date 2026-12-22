@@ -1474,17 +1474,46 @@ fn restore_lpc_scalar(buf: &mut [i32], qlp: &[i32], shift: u32) {
 }
 
 /// Decode a complete FLAC stream to `(StreamInfo, planar samples)`.
+///
+/// When STREAMINFO states a non-zero `total_samples`, decoding stops with
+/// [`DecodeError::Inconsistent`] as soon as the frames hold more samples per
+/// channel than that. A stream that does not state a total (zero) is not
+/// bounded by this function, and a stream may legitimately claim a large
+/// total; for untrusted input use [`decode_with_limit`], because silence
+/// compresses to well under a byte per thousand samples.
 pub fn decode(data: &[u8]) -> Result<(StreamInfo, Vec<Vec<i32>>), DecodeError> {
+    decode_with_limit(data, u64::MAX)
+}
+
+/// Like [`decode`], but fails with [`DecodeError::Inconsistent`] once the
+/// decoded output would exceed `max_samples` samples per channel (the
+/// stream's own `total_samples`, if it states one and it is smaller, applies
+/// as well). The check runs after each frame, so the output can exceed the
+/// limit by at most one block (65,535 samples per channel).
+pub fn decode_with_limit(
+    data: &[u8],
+    max_samples: u64,
+) -> Result<(StreamInfo, Vec<Vec<i32>>), DecodeError> {
     let mut dec = Decoder::new(data)?;
     let info = dec.streaminfo().clone();
+    let limit = match info.total_samples {
+        0 => max_samples,
+        total => total.min(max_samples),
+    };
     // The header's count is only a claim, and one flipped bit can make it 2^36.
     // Reserve no more than a bit of input per sample accounts for: beyond that
     // (near-silence) the vectors grow as the samples turn up.
-    let expected = info.total_samples.min(8 * data.len() as u64);
+    let expected = info.total_samples.min(limit).min(8 * data.len() as u64);
     let mut out: Vec<Vec<i32>> = (0..info.channels)
         .map(|_| Vec::with_capacity(expected as usize))
         .collect();
-    while dec.next_frame(&mut out)?.is_some() {}
+    while dec.next_frame(&mut out)?.is_some() {
+        if out.first().map_or(0, |c| c.len() as u64) > limit {
+            return Err(DecodeError::Inconsistent(
+                "more samples than STREAMINFO total or the caller's limit",
+            ));
+        }
+    }
     Ok((info, out))
 }
 
