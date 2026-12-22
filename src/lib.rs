@@ -40,6 +40,7 @@ mod md5;
 mod prof;
 mod window_table;
 
+pub use decode::decode_verified;
 pub use decode::{decode, DecodeError, Decoder, FrameDecoder, Sample, StreamInfo};
 pub use encode::{EncodeError, EncodeStats, EncodedFrame, Encoder};
 

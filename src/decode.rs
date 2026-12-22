@@ -11,6 +11,7 @@ use core::mem::MaybeUninit;
 
 use crate::bitio::{BitReader, RiceCpu};
 use crate::crc::{crc16, crc8};
+use crate::md5::Md5;
 use crate::prof::{self, Ctr, Stage};
 
 /// Parsed STREAMINFO.
@@ -78,6 +79,9 @@ pub struct FrameDecoder {
     /// The side channel of a 32-bit stereo frame (33 bits wide, so it does
     /// not fit the `i32` scratch). Empty until such a frame shows up.
     wide: Vec<i64>,
+    /// Blocking strategy (true = variable) and coded frame/sample number of
+    /// the frame decoded last.
+    last_header: (bool, u64),
 }
 
 impl StreamInfo {
@@ -144,6 +148,7 @@ impl FrameDecoder {
             info,
             scratch,
             wide: Vec::new(),
+            last_header: (false, 0),
         })
     }
 
@@ -292,6 +297,74 @@ impl<'a> Decoder<'a> {
     }
 }
 
+/// Decode a complete FLAC stream and check it against what its headers say.
+///
+/// On top of the CRC checks of [`decode`], this verifies that
+///
+/// - frame numbers (fixed block size) or sample numbers (variable block size)
+///   run on without a gap, repeat or reordering, and the blocking strategy
+///   does not change;
+/// - the number of samples decoded equals STREAMINFO `total_samples`, when
+///   that is non-zero;
+/// - the MD5 of the decoded PCM equals STREAMINFO `md5`, when that is not all
+///   zero (the encoder had no signature to give).
+///
+/// A failure is [`DecodeError::Inconsistent`]. Hashing costs time, so this is
+/// separate from [`decode`]. Output size is bounded as in [`decode`].
+pub fn decode_verified(data: &[u8]) -> Result<(StreamInfo, Vec<Vec<i32>>), DecodeError> {
+    let mut dec = Decoder::new(data)?;
+    let info = dec.streaminfo().clone();
+    let expected = info.total_samples.min(8 * data.len() as u64);
+    let mut out: Vec<Vec<i32>> = (0..info.channels)
+        .map(|_| Vec::with_capacity(expected as usize))
+        .collect();
+    let (mut frames, mut samples) = (0u64, 0u64);
+    let mut strategy = None;
+    while let Some(bs) = dec.next_frame(&mut out)? {
+        let (variable, number) = dec.core.last_header;
+        if *strategy.get_or_insert(variable) != variable {
+            return Err(DecodeError::Inconsistent("blocking strategy changed"));
+        }
+        let want = if variable { samples } else { frames };
+        if number != want {
+            return Err(DecodeError::Inconsistent("frame number out of sequence"));
+        }
+        frames += 1;
+        samples += bs as u64;
+        if info.total_samples != 0 && samples > info.total_samples {
+            return Err(DecodeError::Inconsistent("more samples than total_samples"));
+        }
+    }
+    if info.total_samples != 0 && samples != info.total_samples {
+        return Err(DecodeError::Inconsistent(
+            "fewer samples than total_samples",
+        ));
+    }
+    if info.md5 != [0; 16] && pcm_md5(&out, info.bits_per_sample) != info.md5 {
+        return Err(DecodeError::Inconsistent("md5 mismatch"));
+    }
+    Ok((info, out))
+}
+
+/// MD5 of planar samples as STREAMINFO defines it: interleaved, little-endian,
+/// each sample sign-extended to a whole number of bytes.
+fn pcm_md5(chans: &[Vec<i32>], bps: u32) -> [u8; 16] {
+    let width = bps.div_ceil(8) as usize;
+    let mut md5 = Md5::new();
+    let mut buf = Vec::with_capacity(4096 * chans.len() * width);
+    let n = chans.first().map_or(0, Vec::len);
+    for start in (0..n).step_by(4096) {
+        buf.clear();
+        for i in start..(start + 4096).min(n) {
+            for c in chans {
+                buf.extend_from_slice(&c[i].to_le_bytes()[..width]);
+            }
+        }
+        md5.update(&buf);
+    }
+    md5.finalize()
+}
+
 impl FrameDecoder {
     /// Parse and decode the frame at the start of `data` into `scratch`
     /// (coded channel domain: a stereo pair is still in its coded
@@ -310,7 +383,7 @@ impl FrameDecoder {
         if br.read_bits(1).ok_or(DecodeError::Truncated)? != 0 {
             return Err(DecodeError::BadFrameHeader("reserved"));
         }
-        let _variable_blocking = br.read_bits(1).ok_or(DecodeError::Truncated)?;
+        let variable_blocking = br.read_bits(1).ok_or(DecodeError::Truncated)? != 0;
         let bs_code = br.read_bits(4).ok_or(DecodeError::Truncated)?;
         let sr_code = br.read_bits(4).ok_or(DecodeError::Truncated)?;
         let ch_assign = br.read_bits(4).ok_or(DecodeError::Truncated)?;
@@ -318,7 +391,8 @@ impl FrameDecoder {
         if br.read_bits(1).ok_or(DecodeError::Truncated)? != 0 {
             return Err(DecodeError::BadFrameHeader("reserved2"));
         }
-        read_utf8(&mut br).ok_or(DecodeError::BadFrameHeader("frame number"))?;
+        let number = read_utf8(&mut br).ok_or(DecodeError::BadFrameHeader("frame number"))?;
+        self.last_header = (variable_blocking, number);
 
         let bs = match bs_code {
             0 => return Err(DecodeError::BadFrameHeader("blocksize code 0")),
