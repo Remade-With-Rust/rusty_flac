@@ -32,6 +32,11 @@ jobs:
       # lossless + claxon oracle too.
       - name: Test (release, libm math)
         run: cargo test --release --features libm
+      # Debug profile: integer-overflow checks and every debug_assert! (the
+      # preconditions of the unsafe SIMD kernels, the bit reader's ranges)
+      # are on here and nowhere else.
+      - name: Test (debug)
+        run: cargo test
 
   no_std:
     name: no_std (${{ matrix.target }})
@@ -48,6 +53,16 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: cargo check --no-default-features --features libm --target ${{ matrix.target }}
+
+  # The library at the Rust version Cargo.toml promises (rust-version).
+  msrv:
+    name: msrv (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+      - run: cargo check --lib
+      - run: cargo check --lib --no-default-features --features libm
 
   lint:
     runs-on: ubuntu-latest
