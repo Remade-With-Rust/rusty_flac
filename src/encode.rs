@@ -227,6 +227,23 @@ impl Encoder {
         })
     }
 
+    /// Whether the stream this encoder writes stays in the FLAC Subset (RFC
+    /// 9639 section 7), as far as the settings decide it: the sample rate
+    /// must be one a frame header can state (whole kHz up to 255, any rate
+    /// up to 65,535 Hz, or tens of Hz up to 655,350 Hz; other rates are
+    /// accepted by [`Encoder::new`] but can only be signalled in STREAMINFO),
+    /// and the block size at most 16384, or 4608 up to 48 kHz. Encoder
+    /// settings other than these (LPC order, partition order) never leave
+    /// the Subset.
+    pub fn is_subset(&self) -> bool {
+        let max_block = if self.sample_rate <= 48_000 {
+            4608
+        } else {
+            16_384
+        };
+        sample_rate_code(self.sample_rate).0 != 0 && self.block_size <= max_block
+    }
+
     /// `0..=8`, the ffmpeg/libFLAC-style speed-vs-ratio knob (maps onto the max
     /// LPC order searched).
     pub fn set_compression_level(&mut self, level: u32) {
@@ -1177,7 +1194,6 @@ fn write_utf8(bw: &mut BitWriter, val: u64) {
     }
 }
 
-/// FLAC frame-header sample-size code for a bit depth.
 /// Frame-header sample-rate code (RFC 9639 section 9.1.2), with the uncommon
 /// rate that codes 12-14 append after the block size as `(value, bits)`.
 ///
@@ -1214,6 +1230,7 @@ fn sample_rate_code(rate: u32) -> (u64, Option<(u64, u32)>) {
     }
 }
 
+/// FLAC frame-header sample-size code for a bit depth.
 fn sample_size_code(bps: u32) -> u64 {
     match bps {
         8 => 1,
