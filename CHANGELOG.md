@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.6.1...v0.7.0) - 2026-12-22
+
+Six changes from aclater (#40-#45), all making the crate stricter about what
+it writes and reads. Two are breaking; see **Changed**.
+
+### Security
+
+- `decode` stops once the frames hold more samples than STREAMINFO's
+  `total_samples` (#40). A 3.4 KB file of digital silence used to decode to
+  210 MB. New `decode_with_limit(data, max_samples)` caps the output for
+  untrusted input, including streams that state no total.
+
+### Fixed
+
+- The encoder refuses samples that do not fit its bit depth, with the new
+  `EncodeError::SampleOutOfRange` (#42). Such a sample was written wrapped: a
+  70,000 at 16 bits decoded as 4,464, and the MD5 matched the wrapped value, so
+  no decoder noticed. A stereo pair at the `i32` extremes also overflowed in
+  the side channel. A refused push buffers nothing.
+- The decoder refuses a frame whose header states a sample rate or bit depth
+  different from STREAMINFO, and the forbidden block size 65,536 (#43). A frame
+  at another depth used to be scaled wrongly in `f32`/`i16` output.
+
+### Added
+
+- `decode_verified` checks what `decode` does not: frame numbers in sequence
+  (no gap, repeat or reordering), the sample count against `total_samples`,
+  and the PCM against the STREAMINFO MD5 (#41).
+- `Encoder::is_subset()` says whether the sample rate and block size keep the
+  stream in the FLAC Subset (#44).
+
+### Changed
+
+- **Breaking:** `EncodeError` has a new variant, `SampleOutOfRange`. Code that
+  matches it exhaustively needs one more arm.
+- **Breaking in behaviour:** `decode` and `FrameDecoder` now return an error for
+  streams they used to accept: frames past STREAMINFO's total, and frames
+  whose rate or depth differs from STREAMINFO.
+
+### Other
+
+- CI also runs the test suite in the debug profile, and checks the declared
+  MSRV, Rust 1.85 (#45).
+
 ## [0.6.1](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.6.0...v0.6.1) - 2026-12-22
 
 ### Fixed
