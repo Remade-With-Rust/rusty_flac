@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.6.0...v0.6.1) - 2026-12-22
+
+### Fixed
+
+- Encoded files are now FLAC Subset streams (#37, reported by aclater). Every
+  frame header used to say "see STREAMINFO" for the sample rate, which RFC 9639
+  section 7 forbids in the Subset, so strict decoders such as hardware players
+  could refuse the files. Headers now state the rate, as libFLAC's do. Only
+  the header bytes change: every subframe is the same bits as 0.6.0, and
+  decoded audio is identical.
+
 ## [0.6.0](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.5.2...v0.6.0) - 2026-12-16
 
 Output is byte-identical to 0.5.2, and the API is unchanged.
