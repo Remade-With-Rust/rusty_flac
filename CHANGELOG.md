@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.6.0...v0.6.1) - 2026-12-22
+
+### Fixed
+
+- *(encode)* state the sample rate in every frame header (FLAC Subset)
+
 ## [0.6.0](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.5.2...v0.6.0) - 2026-12-16
 
 Output is byte-identical to 0.5.2, and the API is unchanged.
