@@ -114,3 +114,26 @@ fn every_frame_header_states_its_sample_rate() {
         assert_eq!(chans, vec![l, r], "{rate} Hz round trip");
     }
 }
+
+#[test]
+fn is_subset_reports_rates_and_block_sizes_the_format_cannot_state() {
+    // Rates a frame header can state.
+    for rate in [8_000, 44_100, 96_000, 352_800, 384_000, 655_350] {
+        assert!(Encoder::new(rate, 2, 16).unwrap().is_subset(), "{rate}");
+    }
+    // Accepted by `new`, but only STREAMINFO can carry them.
+    for rate in [655_351, 768_000, 1_048_575] {
+        assert!(!Encoder::new(rate, 2, 16).unwrap().is_subset(), "{rate}");
+    }
+    // Block size limits: 4608 up to 48 kHz, 16384 above.
+    let mut e = Encoder::new(48_000, 2, 16).unwrap();
+    e.set_block_size(4608).unwrap();
+    assert!(e.is_subset());
+    e.set_block_size(4609).unwrap();
+    assert!(!e.is_subset());
+    let mut e = Encoder::new(96_000, 2, 16).unwrap();
+    e.set_block_size(16_384).unwrap();
+    assert!(e.is_subset());
+    e.set_block_size(16_385).unwrap();
+    assert!(!e.is_subset());
+}
