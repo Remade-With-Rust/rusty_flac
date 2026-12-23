@@ -4551,7 +4551,13 @@ mod tests {
     /// a different tail, a stream shorter than one block).
     #[test]
     fn finish_and_reset_matches_fresh_encoders() {
-        for &(ch, level) in &[(1u32, 0u32), (1, 8), (2, 5)] {
+        // Under Miri (~1000x slower) the slow level-8 mono configuration is left out; the chunk sequence is unchanged.
+        let configs: &[(u32, u32)] = if cfg!(miri) {
+            &[(1, 0), (2, 5)]
+        } else {
+            &[(1, 0), (1, 8), (2, 5)]
+        };
+        for &(ch, level) in configs {
             let mut reused = Encoder::new(16000, ch, 16).unwrap();
             reused.set_compression_level(level);
             for (k, &n) in [8000usize, 8192, 3904, 8000, 100, 12345, 8000]
@@ -4591,7 +4597,13 @@ mod tests {
             assert_eq!(enc.set_block_size(bad), Err(EncodeError::BadBlockSize(bad)));
         }
         enc.set_compression_level(8);
-        for bs in [16u32, 1152, 1176, 4608, 65535] {
+        // Under Miri (~1000x slower) the two largest sizes (3 x 65535 frames at level 8) are left out.
+        let sizes: &[u32] = if cfg!(miri) {
+            &[16, 1152, 1176]
+        } else {
+            &[16, 1152, 1176, 4608, 65535]
+        };
+        for &bs in sizes {
             enc.set_block_size(bs).unwrap();
             for n in [3 * bs as usize, 3 * bs as usize + 5] {
                 let x: Vec<i32> = (0..n * 2)
@@ -5351,7 +5363,9 @@ mod tests {
     #[test]
     fn best_k_matches_ascending_scan() {
         let mut x = 0x2545_f491_4f6c_dd1du64;
-        for case in 0..4000 {
+        // Under Miri (~1000x slower) 160 cases still run every `cnt` class 20 times.
+        let cases = if cfg!(miri) { 160 } else { 4000 };
+        for case in 0..cases {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;

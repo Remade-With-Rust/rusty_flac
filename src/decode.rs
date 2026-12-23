@@ -1836,7 +1836,8 @@ mod tests {
     /// signal) and 6 channels, 16- and 8-bit; i16 refuses a 24-bit stream.
     #[test]
     fn interleaved_matches_planar() {
-        let (l, r) = test_signal(40_000);
+        // Under Miri (~1000x slower) a 9_000-frame signal (two full blocks and a tail) is enough.
+        let (l, r) = test_signal(if cfg!(miri) { 9_000 } else { 40_000 });
         let streams: Vec<(Vec<u8>, u32)> = [1usize, 2, 6]
             .iter()
             .flat_map(|&ch| [16u32, 8].into_iter().map(move |bps| (ch, bps)))
