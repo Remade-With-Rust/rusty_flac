@@ -638,15 +638,22 @@ mod tests {
     /// quotients, starting at every pending-bit offset.
     #[test]
     fn write_rice_run_matches_codewords() {
+        // Miri runs ~1000x slower than native: fewer values and a shorter long-quotient range (still past the
+        // 64-bit window, so the same escape paths run); k steps by 3 (and always includes 0, 29 and 30).
+        let (nvals, qmask, kstep) = if cfg!(miri) {
+            (30, 0x3fff, 3)
+        } else {
+            (300, 0x3ff_ffff, 1)
+        };
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        for k in 0..=30u32 {
-            let vals: Vec<i32> = (0..300)
+        for k in (0..=30u32).filter(|k| !cfg!(miri) || k % kstep == 0 || *k >= 29) {
+            let vals: Vec<i32> = (0..nvals)
                 .map(|i| {
                     x ^= x << 13;
                     x ^= x >> 7;
                     x ^= x << 17;
                     let mag = match i % 7 {
-                        0 => (x >> 40) as i32 & 0x3ff_ffff, // long quotient at small k
+                        0 => (x >> 40) as i32 & qmask, // long quotient at small k
                         1 => 0,
                         _ => ((x >> 20) as i32) >> (31 - k.min(29) - 1),
                     };
