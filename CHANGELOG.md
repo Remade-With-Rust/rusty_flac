@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.7.1...v0.7.2) - 2026-12-23
+
+### Other
+
+- Miri-sized variants of five slow tests
+
 ## [0.7.1](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.7.0...v0.7.1) - 2026-12-23
 
 Encoder output is unchanged.
