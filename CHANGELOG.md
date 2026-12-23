@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.7.0...v0.7.1) - 2026-12-23
+
+Encoder output is unchanged.
+
+### Fixed
+
+- A tag appended after the audio no longer fails the decode (#46, reported by
+  aclater). A 128-byte ID3v1 tag made `decode` return `BadFrameHeader("sync")`
+  and drop everything it had decoded. Bytes after the audio that are not a
+  frame now end the stream: once STREAMINFO's total is reached, or, when it
+  states none, when they are an ID3v1, APEv2 or ID3 tag. Further valid frames
+  are still decoded, and a stream holding more samples than it states is still
+  an error.
+- The bit reader refuses a Rice quotient above 2^31 instead of letting it wrap.
+- `FrameDecoder::new` refuses `bits_per_sample` of 0 or above 32 in a hand-built
+  `StreamInfo`.
+
+### Changed
+
+- The encoder's `RUSTY_FLAC_TIMING` stage print needs the `profile` feature. A
+  default build no longer reads the environment or writes to stderr.
+
+### Other
+
+- `SECURITY.md`: report vulnerabilities privately through the Security tab.
+
 ## [0.7.0](https://github.com/Remade-With-Rust/rusty_flac/compare/v0.6.1...v0.7.0) - 2026-12-22
 
 Six changes from aclater (#40-#45), all making the crate stricter about what
