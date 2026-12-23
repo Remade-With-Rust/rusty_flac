@@ -65,6 +65,8 @@ pub struct Decoder<'a> {
     /// Byte offset of the next frame's first byte.
     pos: usize,
     core: FrameDecoder,
+    /// Samples per channel decoded so far.
+    decoded: u64,
 }
 
 /// Decodes FLAC frames handed over one at a time — e.g. the packets a
@@ -142,6 +144,11 @@ impl FrameDecoder {
     pub fn new(info: StreamInfo) -> Result<FrameDecoder, DecodeError> {
         if info.channels == 0 || info.channels > 8 {
             return Err(DecodeError::Inconsistent("channels"));
+        }
+        // `StreamInfo`'s fields are public: a hand-built one could ask the
+        // bit reader for more than 32 bits at a time.
+        if info.bits_per_sample == 0 || info.bits_per_sample > 32 {
+            return Err(DecodeError::Inconsistent("bits per sample"));
         }
         let scratch = vec![Vec::new(); info.channels as usize];
         Ok(FrameDecoder {
@@ -236,7 +243,12 @@ impl<'a> Decoder<'a> {
         }
         let info = info.ok_or(DecodeError::NotFlac)?;
         let core = FrameDecoder::new(info)?;
-        Ok(Decoder { data, pos, core })
+        Ok(Decoder {
+            data,
+            pos,
+            core,
+            decoded: 0,
+        })
     }
 
     pub fn streaminfo(&self) -> &StreamInfo {
@@ -287,14 +299,46 @@ impl<'a> Decoder<'a> {
     /// Decode the next frame into the core's scratch (coded channel
     /// domain). Returns `(block size, channel assignment)`, or `None` at end
     /// of stream. `pos` advances only past a frame that decoded cleanly.
+    ///
+    /// Bytes after the audio that are not a frame end the stream instead of
+    /// failing it: once every sample STREAMINFO promises has been decoded, or,
+    /// when it states no total, when they are a tag (ID3v1 `TAG`, APEv2
+    /// `APETAGEX`, `ID3`). Taggers append these to FLAC files. More real
+    /// frames are still decoded (and [`decode`] refuses a stream that holds
+    /// more samples than it says).
     fn decode_frame(&mut self) -> Result<Option<(usize, u32)>, DecodeError> {
         if self.pos >= self.data.len() {
             return Ok(None);
         }
-        let (bs, ch_assign, used) = self.core.decode_coded(&self.data[self.pos..])?;
-        self.pos += used;
-        Ok(Some((bs, ch_assign)))
+        let rest = &self.data[self.pos..];
+        match self.core.decode_coded(rest) {
+            Ok((bs, ch_assign, used)) => {
+                self.pos += used;
+                self.decoded += bs as u64;
+                Ok(Some((bs, ch_assign)))
+            }
+            Err(e) => {
+                let total = self.core.info.total_samples;
+                let trailing = self.decoded > 0
+                    && if total != 0 {
+                        self.decoded >= total
+                    } else {
+                        is_trailing_tag(rest)
+                    };
+                if trailing {
+                    self.pos = self.data.len();
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
+}
+
+/// Whether `rest` starts with a tag format taggers append after FLAC audio.
+fn is_trailing_tag(rest: &[u8]) -> bool {
+    rest.starts_with(b"TAG") || rest.starts_with(b"APETAGEX") || rest.starts_with(b"ID3")
 }
 
 /// Decode a complete FLAC stream and check it against what its headers say.
